@@ -1,0 +1,3254 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Base do Jogo - Protótipo</title>
+<style>
+  html, body { 
+    margin: 0; 
+    padding: 0; 
+    width: 100vw; 
+    height: 100vh; 
+    background: #0b0b10; 
+    overflow: hidden; 
+    display: flex; 
+    align-items: center; 
+    justify-content: center; 
+  }
+  canvas { 
+    background: #000; 
+    image-rendering: pixelated; 
+    width: 100vw; 
+    height: 100vh; 
+    object-fit: contain; 
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="540"></canvas>
+
+<script>
+const canvas = document.getElementById('game');
+let ctx = canvas.getContext('2d');   // 'let' para poder trocar temporariamente pela camada dos textos (LABEL_LAYER)
+const W = canvas.width, H = canvas.height;
+const viewW = () => W / CONFIG.zoom;   
+ctx.imageSmoothingEnabled = false;
+
+const CONFIG = {
+  walkSpeed: 190,      
+  runSpeed: 300,       
+  accel: 1400,         
+  friction: 1800,      
+  camLerp: 5,          
+  camLookAhead: 90,    
+  interactRange: 60,   
+  floorY: 440,         
+  spriteHeight: 140,   
+  strideLength: 400,   
+  stepBob: 1,          
+  depthSpeed: 0.55,    
+  walkMinY: 448,       
+  walkMaxY: 528,       
+  interactDepth: 55,   
+  depthScaleMin: 0.92, 
+  depthScaleMax: 1.08, 
+  sfxVolume: 0.8,      
+  zoom: 1.5,           
+  
+  powerOutage: true,   
+  darkness: 0.88,      
+  visionRadius: 180,   
+  
+  bottomObjY: 50,      
+  colliderInset: 12,   
+  footW: 28,           
+  footD: 8,            
+
+  loadingTime: 7,      
+  newGameLoadingTime: 4, 
+
+  showMenu: true,      
+  showIntro: false,    
+
+  debug: false
+};
+const bottomY = () => CONFIG.floorY + CONFIG.bottomObjY;  
+
+const ASSET_ERRORS = [];
+function assetFailed(src) {
+  if (ASSET_ERRORS.includes(src)) return;
+  ASSET_ERRORS.push(src);
+  console.warn('Arquivo não encontrado:', src);
+}
+
+const LOAD = { total: 0, done: 0 };
+function watchAsset(el, okEvent) {
+  LOAD.total++;
+  let counted = false;
+  const finish = () => { if (!counted) { counted = true; LOAD.done++; } };
+  el.addEventListener(okEvent, finish);
+  el.addEventListener('error', finish);   
+}
+
+const SPRITE = { cols:5, fw:246, fh:250, anchorX:125, idleFrame:0, walkFrames:[1,24], img:new Image(), ready:false };
+watchAsset(SPRITE.img, 'load');
+SPRITE.img.onload = () => SPRITE.ready = true;
+SPRITE.img.onerror = () => assetFailed('imagens/sprites/player_walk.png');
+SPRITE.img.src = 'imagens/sprites/player_walk.png';
+
+const IDLE = { img:new Image(), ready:false, cols:5, fw:246, fh:250, anchorX:125, frames:25, fps:13 };
+watchAsset(IDLE.img, 'load');
+IDLE.img.onload = () => IDLE.ready = true;
+IDLE.img.onerror = () => assetFailed('imagens/sprites/player_idle.png');
+IDLE.img.src = 'imagens/sprites/player_idle.png';
+
+const IMAGES = {};
+function loadImage(key, src) {
+  const img = new Image();
+  watchAsset(img, 'load');
+  img.onload = () => IMAGES[key] = img;
+  img.onerror = () => assetFailed(src);
+  img.src = src;
+}
+loadImage('floor', 'imagens/cenario/chao.png');           
+loadImage('floor_porao', 'imagens/cenario/chao_porao.png');   // chão próprio do porão (opcional)
+loadImage('wall', 'imagens/cenario/parede.png');
+loadImage('wall_porao', 'imagens/cenario/parede_porao.png');   // parede própria do porão (opcional)          
+loadImage('fantasma', 'imagens/sprites/fantasma_idle.png');   // folha 5x5 de 144x205 por quadro (25 quadros) - substitui a silhueta da sombra
+loadImage('door', 'imagens/objetos/door.png');             
+loadImage('door_green', 'imagens/objetos/door_green.png'); 
+loadImage('telephone', 'imagens/objetos/telephone.png');
+loadImage('stairs_up', 'imagens/objetos/escada_subir.png');   // 200x180: escada subindo, escurecendo até sumir
+loadImage('gerador', 'imagens/objetos/gerador.png');   
+loadImage('lustre_aceso', 'imagens/objetos/lustre_aceso.png');   
+loadImage('lustre_apagado', 'imagens/objetos/lustre_apagado.png'); 
+
+const SOUNDS = {};
+function loadSound(key, src, volume = 0.5) {
+  const a = new Audio(src);
+  a.preload = 'auto';
+  watchAsset(a, 'loadeddata');
+  a.addEventListener('error', () => assetFailed(src));
+  SOUNDS[key] = { audio: a, volume };
+}
+
+function loadSoundAny(key, srcs, volume = 0.5) {
+  let i = 0;
+  const a = new Audio();
+  a.preload = 'auto';
+  SOUNDS[key] = { audio: a, volume };
+  watchAsset(a, 'loadeddata');
+  a.addEventListener('error', () => {
+    if (++i < srcs.length) a.src = srcs[i];
+    else { delete SOUNDS[key]; assetFailed(srcs.join(' | ')); }
+  });
+  a.src = srcs[0];
+}
+
+function playSound(key, pitchRange = 0, volumeMult = 1) {
+  const snd = SOUNDS[key];
+  if (!snd) return;
+  const a = snd.audio.cloneNode();
+  a.volume = Math.min(1, snd.volume * volumeMult * CONFIG.sfxVolume);
+  if (pitchRange > 0) {
+    a.playbackRate = 1 + (Math.random() * 2 - 1) * pitchRange;
+  }
+  a.play().catch(() => {});
+}
+
+loadSound('door_open', 'audio/sfx/porta_abrindo.mp3', 1);
+loadSoundAny('collected_item', ['audio/sfx/collected_item.mp3'], 1);
+loadSound('blocked_door', 'audio/sfx/blocked_door.mp3', 1);
+loadSound('click_menu', 'audio/sfx/click_menu.mp3', 1);
+loadSound('objetivo', 'audio/sfx/objetivo.mp3', 1);
+
+
+/* --- Áudio espacial do fantasma ---
+   faparição.mp3 toca uma vez quando ela surge; fantasma.mp3 fica em loop
+   enquanto ela estiver visível. O volume diminui com a distância e o pan
+   acompanha o lado em que ela está em relação ao jogador. */
+const GHOST_AUDIO = {
+  appearance: new Audio('audio/sfx/faparição.mp3'),
+  presence: new Audio('audio/sfx/fantasma.mp3'),
+  ctx: null, nodes: [], ready: false, failed: false,
+  appearancePlayed: false, appearanceEverPlayed: false, present: false,
+  fadingOut: false, fadeOutRemaining: 0, fadeOutStartVolume: 0, fadeOutDuration: 1.8,
+  maxDistance: 900, minVolume: 0.08, volume: 0, pan: 0
+};
+GHOST_AUDIO.appearance.preload = 'auto';
+GHOST_AUDIO.presence.preload = 'auto';
+GHOST_AUDIO.presence.loop = true;
+GHOST_AUDIO.appearance.addEventListener('error', () => assetFailed('audio/sfx/faparição.mp3'));
+GHOST_AUDIO.presence.addEventListener('error', () => assetFailed('audio/sfx/fantasma.mp3'));
+GHOST_AUDIO.appearance.volume = 0.85;
+GHOST_AUDIO.presence.volume = 0;
+
+function initGhostAudioPan() {
+  if (GHOST_AUDIO.ready || GHOST_AUDIO.failed) return;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { GHOST_AUDIO.failed = true; return; }
+    GHOST_AUDIO.ctx = new AC();
+    if (!GHOST_AUDIO.ctx.createStereoPanner) { GHOST_AUDIO.failed = true; return; }
+    for (const audio of [GHOST_AUDIO.appearance, GHOST_AUDIO.presence]) {
+      const source = GHOST_AUDIO.ctx.createMediaElementSource(audio);
+      const pan = GHOST_AUDIO.ctx.createStereoPanner();
+      source.connect(pan);
+      pan.connect(GHOST_AUDIO.ctx.destination);
+      GHOST_AUDIO.nodes.push({ audio, pan });
+    }
+    GHOST_AUDIO.ready = true;
+  } catch (err) {
+    console.warn('Áudio espacial do fantasma indisponível:', err);
+    GHOST_AUDIO.failed = true;
+  }
+}
+
+function startGhostAppearanceAudio() {
+  initGhostAudioPan();
+  if (GHOST_AUDIO.ctx && GHOST_AUDIO.ctx.state === 'suspended') GHOST_AUDIO.ctx.resume();
+  GHOST_AUDIO.appearancePlayed = true;
+  // O som de aparição é exclusivo da primeira vez em toda a partida.
+  if (!GHOST_AUDIO.appearanceEverPlayed) {
+    GHOST_AUDIO.appearanceEverPlayed = true;
+    GHOST_AUDIO.appearance.currentTime = 0;
+    GHOST_AUDIO.appearance.play().catch(() => {});
+  }
+  if (GHOST_AUDIO.presence.paused) {
+    GHOST_AUDIO.presence.currentTime = 0;
+    GHOST_AUDIO.presence.play().catch(() => {});
+  }
+  GHOST_AUDIO.present = true;
+  GHOST_AUDIO.fadingOut = false;
+  GHOST_AUDIO.fadeOutRemaining = 0;
+}
+
+function updateGhostAudio(dt = 0.016) {
+  const visible = scare.phase !== 'idle' && scare.alpha > 0.02 && sceneId === scare.sceneId;
+  if (visible && !GHOST_AUDIO.present) startGhostAppearanceAudio();
+
+  // Ao mudar de cenário ou desaparecer, a ambiência se afasta gradualmente
+  // em vez de ser interrompida de uma vez. Se ela voltar durante o fade,
+  // o som retoma sem reiniciar a faixa nem repetir o áudio de aparição.
+  if (!visible && GHOST_AUDIO.present) {
+    if (!GHOST_AUDIO.fadingOut) {
+      GHOST_AUDIO.fadingOut = true;
+      GHOST_AUDIO.fadeOutRemaining = GHOST_AUDIO.fadeOutDuration;
+      GHOST_AUDIO.fadeOutStartVolume = GHOST_AUDIO.volume;
+    }
+    GHOST_AUDIO.fadeOutRemaining = Math.max(0, GHOST_AUDIO.fadeOutRemaining - dt);
+    const fadeRatio = GHOST_AUDIO.fadeOutRemaining / GHOST_AUDIO.fadeOutDuration;
+    GHOST_AUDIO.volume = GHOST_AUDIO.fadeOutStartVolume * fadeRatio;
+    GHOST_AUDIO.pan *= fadeRatio;
+    GHOST_AUDIO.presence.volume = clamp(GHOST_AUDIO.volume, 0, 1);
+    for (const n of GHOST_AUDIO.nodes) n.pan.pan.value = GHOST_AUDIO.pan;
+
+    if (GHOST_AUDIO.fadeOutRemaining <= 0) {
+      GHOST_AUDIO.presence.pause();
+      GHOST_AUDIO.presence.currentTime = 0;
+      GHOST_AUDIO.appearancePlayed = false;
+      GHOST_AUDIO.present = false;
+      GHOST_AUDIO.fadingOut = false;
+      GHOST_AUDIO.volume = 0;
+      GHOST_AUDIO.pan = 0;
+      GHOST_AUDIO.presence.volume = 0;
+      for (const n of GHOST_AUDIO.nodes) n.pan.pan.value = 0;
+    }
+    return;
+  }
+  if (!visible) return;
+  GHOST_AUDIO.fadingOut = false;
+  GHOST_AUDIO.fadeOutRemaining = 0;
+
+  const dx = scare.x - player.x;
+  const distance = Math.abs(dx);
+  const falloff = clamp(1 - distance / GHOST_AUDIO.maxDistance, 0, 1);
+  const targetVolume = (GHOST_AUDIO.minVolume + (1 - GHOST_AUDIO.minVolume) * Math.pow(falloff, 1.6)) * CONFIG.sfxVolume;
+  const targetPan = clamp(dx / 320, -1, 1); // fantasma à esquerda = canal esquerdo; à direita = canal direito
+  const smooth = Math.min(1, dt * 5);
+  GHOST_AUDIO.volume += (targetVolume - GHOST_AUDIO.volume) * smooth;
+  GHOST_AUDIO.pan += (targetPan - GHOST_AUDIO.pan) * smooth;
+  GHOST_AUDIO.presence.volume = clamp(GHOST_AUDIO.volume, 0, 1);
+  for (const n of GHOST_AUDIO.nodes) n.pan.pan.value = GHOST_AUDIO.pan;
+  if (GHOST_AUDIO.ctx && GHOST_AUDIO.ctx.state === 'suspended') GHOST_AUDIO.ctx.resume();
+  if (GHOST_AUDIO.presence.paused) GHOST_AUDIO.presence.play().catch(() => {});
+}
+
+// Para TODO o áudio do fantasma e zera o estado (usado ao sair da partida, voltar ao menu ou carregar um save).
+// Sem isto, a ambiência dela continuava tocando no menu inicial, porque o update do jogo só roda durante a partida.
+function stopGhostAudio() {
+  const G = GHOST_AUDIO;
+  G.presence.pause();   G.presence.currentTime = 0;   G.presence.volume = 0;
+  G.appearance.pause(); G.appearance.currentTime = 0;
+  G.volume = 0; G.pan = 0;
+  G.present = false; G.fadingOut = false; G.fadeOutRemaining = 0; G.fadeOutStartVolume = 0;
+  G.appearancePlayed = false;
+  G.appearanceEverPlayed = false;          // uma nova partida volta a tocar o som de aparição na primeira vez
+  for (const n of G.nodes) n.pan.pan.value = 0;
+}
+
+// Menu de pausa: silencia o fantasma sem perder a posição (volta sozinho quando o jogo continua).
+function pauseGhostAudio() {
+  GHOST_AUDIO.presence.pause();
+  GHOST_AUDIO.appearance.pause();
+}
+
+/* --- Áudios específicos do gerador --- */
+loadSound('ligando_gerador', 'audio/sfx/ligando_gerador.mp3', 1);
+
+// Áudio do gerador ligado (loop com crossfade, sem corte seco).
+// Dois players se alternam: o fim de um se funde com o início do outro.
+// Usa só <audio> comum (sem Web Audio), então funciona também em file://.
+const GEN_AUDIO = {
+  src: 'audio/sfx/gerador_ligado.mp3',
+  crossfade: 1.5,   // segundos de fusão entre o fim e o início do loop (e fade-in ao começar)
+  nearDist: 150,    // até essa distância do gerador: volume máximo
+  farDist: 1100,    // distância em que o som chega no mínimo (perto da porta)
+  minVolume: 0.05,  // volume mínimo audível na porta do porão
+  curve: 2,         // maior = o som cai mais rápido ao se afastar
+  smooth: 6,        // suavização do volume por distância / ao sair do porão
+  panMax: 1,        // quanto o som vai para o lado (0 = centro, 1 = só um ouvido)
+  panDead: 40,      // até essa distância (px) do gerador o som fica centralizado
+  panDist: 450,     // distância (px) em que o som já está todo no lado do gerador
+  panCurve: 0.8,    // menor = o som vai para o lado mais rápido ao se afastar
+  muted: false,
+  players: [], active: 0, vol: 0, pan: 0,
+  wanted: false,     // o gerador deve estar tocando (usado pelo timer de segurança)
+  suspended: false   // pausado pelo menu de pausa (não deve ser reiniciado sozinho)
+};
+// Panning estéreo precisa de Web Audio, que só funciona com o jogo aberto por servidor
+// (Live Server / localhost / http). Abrindo o arquivo direto (file://) o navegador deixa
+// o som mudo, então nesse caso o jogo cai no modo sem panning (só volume).
+const GEN_PAN = { ctx: null, node: null, ready: false, failed: !/^https?:$/.test(location.protocol) };
+if (GEN_PAN.failed) console.warn('Stereo do gerador desativado: abra o jogo por servidor (Live Server do VS Code / http://localhost), não direto do arquivo.');
+GEN_AUDIO.players = [0, 1].map(() => {
+  const a = new Audio(GEN_AUDIO.src);
+  a.preload = 'auto';
+  a.volume = 0;
+  return a;
+});
+// O loop NÃO depende mais só do frame do jogo: se a aba perder o foco ou o frame travar,
+// o timer e os eventos abaixo continuam passando a vez entre os dois players.
+GEN_AUDIO.players.forEach(p => {
+  p.addEventListener('ended', () => generatorKeepLooping());
+  p.addEventListener('timeupdate', () => generatorKeepLooping());
+});
+setInterval(() => generatorKeepLooping(), 100);
+watchAsset(GEN_AUDIO.players[0], 'loadeddata');
+GEN_AUDIO.players[0].addEventListener('error', () => assetFailed(GEN_AUDIO.src));
+
+function initGeneratorPan() {
+  if (GEN_PAN.ready || GEN_PAN.failed) return;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { GEN_PAN.failed = true; return; }
+    GEN_PAN.ctx = new AC();
+    if (!GEN_PAN.ctx.createStereoPanner) { GEN_PAN.failed = true; GEN_PAN.ctx.close(); return; }
+    GEN_PAN.node = GEN_PAN.ctx.createStereoPanner();
+    GEN_PAN.node.connect(GEN_PAN.ctx.destination);
+    GEN_AUDIO.players.forEach(p => GEN_PAN.ctx.createMediaElementSource(p).connect(GEN_PAN.node));
+    GEN_PAN.ready = true;
+  } catch (e) {
+    console.warn('Panning do gerador indisponível:', e);
+    GEN_PAN.failed = true;
+  }
+}
+
+function setGeneratorMuted(m) {
+  GEN_AUDIO.muted = m;
+  GEN_AUDIO.players.forEach(p => p.muted = m);
+}
+
+function stopGeneratorLoop() {
+  GEN_AUDIO.wanted = false;
+  GEN_AUDIO.suspended = false;
+  GEN_AUDIO.vol = 0;
+  GEN_AUDIO.pan = 0;
+  if (GEN_PAN.ready) GEN_PAN.node.pan.value = 0;
+  GEN_AUDIO.active = 0;
+  GEN_AUDIO.players.forEach(p => { p.pause(); p.currentTime = 0; p.volume = 0; });
+}
+
+function pauseGeneratorLoop() {            // usado no menu de pausa (mantém a posição)
+  GEN_AUDIO.suspended = true;
+  GEN_AUDIO.players.forEach(p => p.pause());
+}
+
+function generatorIsPlaying() {
+  return GEN_AUDIO.players.some(p => !p.paused);
+}
+
+// Envelope (fade-in/out de cada faixa) + passagem de bastão entre os dois players.
+// Chamada pelo frame do jogo, por um timer e pelos eventos do <audio>.
+function generatorKeepLooping() {
+  const G = GEN_AUDIO, P = G.players;
+  if (!G.wanted || G.suspended) return;
+
+  for (const p of P) {
+    if (p.paused || !isFinite(p.duration)) continue;
+    const cf = Math.min(G.crossfade, p.duration / 2);
+    const fadeIn  = Math.min(1, p.currentTime / cf);
+    const fadeOut = Math.min(1, Math.max(0, (p.duration - p.currentTime) / cf));
+    p.volume = clamp(G.vol * fadeIn * fadeOut, 0, 1);
+  }
+
+  const cur = P[G.active], other = P[1 - G.active];
+  if (!isFinite(cur.duration)) return;
+  const cf = Math.min(G.crossfade, cur.duration / 2);
+  // Faixa atual entrou no trecho final OU já acabou: o outro player assume
+  if ((cur.ended || cur.currentTime >= cur.duration - cf) && other.paused) {
+    other.currentTime = 0;
+    other.volume = 0;
+    other.play().catch(() => {});
+    G.active = 1 - G.active;
+  }
+}
+
+function updateGeneratorAudio(dt = 0.016) {
+  const P = GEN_AUDIO.players;
+  // O loop só começa depois que as luzes terminaram de piscar e acenderam,
+  // e só existe dentro do porão. No corredor da casa: silêncio total.
+  const shouldPlay = power.on && power.flicker <= 0 && sceneId === 'porao';
+
+  let target = 0, targetPan = 0;
+  if (shouldPlay) {
+    const gen = SCENES.porao.interactables.find(i => i.id === 'gerador');
+    const genX = gen ? gen.x : 1200;
+    const dist = Math.abs(player.x - genX);
+    const t = clamp((dist - GEN_AUDIO.nearDist) / (GEN_AUDIO.farDist - GEN_AUDIO.nearDist), 0, 1);
+    // Gerador à direita do jogador -> som no ouvido direito; à esquerda -> esquerdo
+    // O pan tem alcance próprio (não depende da curva de volume): vale nos dois sentidos.
+    // Personagem foi para a ESQUERDA -> gerador fica à direita -> som no fone DIREITO (e vice-versa).
+    const tp = clamp((dist - GEN_AUDIO.panDead) / (GEN_AUDIO.panDist - GEN_AUDIO.panDead), 0, 1);
+    targetPan = Math.sign(genX - player.x) * Math.pow(tp, GEN_AUDIO.panCurve) * GEN_AUDIO.panMax;
+    const falloff = Math.pow(1 - t, GEN_AUDIO.curve);
+    target = (GEN_AUDIO.minVolume + (1 - GEN_AUDIO.minVolume) * falloff) * CONFIG.sfxVolume;
+  }
+
+  if (!shouldPlay && GEN_AUDIO.vol <= 0.004) {   // já silenciou: garante que está parado
+    if (generatorIsPlaying()) stopGeneratorLoop();
+    return;
+  }
+
+  GEN_AUDIO.wanted = true;
+  if (shouldPlay) { GEN_AUDIO.suspended = false; initGeneratorPan(); }
+  if (GEN_PAN.ready && GEN_PAN.ctx.state === 'suspended') GEN_PAN.ctx.resume();
+
+  // Inicia (ou retoma depois da pausa) o loop
+  if (shouldPlay && !generatorIsPlaying()) {
+    const resume = P.filter(p => p.currentTime > 0 && !p.ended);
+    (resume.length ? resume : [P[GEN_AUDIO.active]]).forEach(p => p.play().catch(() => {}));
+  }
+
+  // Volume geral por distância, suavizado (sobe ao ligar, desce ao sair do porão)
+  const k = Math.min(1, dt * GEN_AUDIO.smooth);
+  GEN_AUDIO.vol += (target - GEN_AUDIO.vol) * k;
+  GEN_AUDIO.pan += (targetPan - GEN_AUDIO.pan) * k;
+  if (GEN_PAN.ready) GEN_PAN.node.pan.value = clamp(GEN_AUDIO.pan, -1, 1);
+
+  // Envelope de cada faixa + crossfade (mesma rotina usada pelo timer de segurança)
+  generatorKeepLooping();
+
+  if (!shouldPlay && GEN_AUDIO.vol <= 0.004) stopGeneratorLoop();
+}
+
+/* --- Áudio de passos contínuo com corte antecipado para evitar gap --- */
+const walkAudio = new Audio('audio/sfx/walk.mp3');
+walkAudio.preload = 'auto';
+walkAudio.addEventListener('error', () => assetFailed('audio/sfx/walk.mp3'));
+
+function loopWalkAudio() {
+  if (walkAudio.duration && walkAudio.currentTime >= walkAudio.duration - 0.15) {
+    walkAudio.currentTime = 0;
+    walkAudio.play().catch(() => {});
+  }
+}
+
+const MUSIC = {
+  src: 'audio/ambiencia/ambience_home.mp3',
+  volume: 1.0,
+  crossfade: 8,
+  muted: false,
+  players: [], active: 0, started: false, timer: null
+};
+
+function startMusic() {
+  if (MUSIC.started) return;
+  MUSIC.started = true;
+  MUSIC.players = [0, 1].map(() => {
+    const a = new Audio(MUSIC.src);
+    a.preload = 'auto';
+    a.volume = 0;
+    a.addEventListener('error', () => { clearInterval(MUSIC.timer); assetFailed(MUSIC.src); });
+    return a;
+  });
+  MUSIC.active = 0;
+  MUSIC.players[0].play().catch(() => { MUSIC.started = false; clearInterval(MUSIC.timer); MUSIC.players = []; });
+  MUSIC.timer = setInterval(updateMusic, 50);
+}
+
+function updateMusic() {
+  if (!MUSIC.players.length) return;
+  for (const p of MUSIC.players) {
+    if (p.paused || !isFinite(p.duration)) continue;
+    const cf = Math.min(MUSIC.crossfade, p.duration / 2);
+    const t = p.currentTime, d = p.duration;
+    const fadeIn  = Math.min(1, t / cf);
+    const fadeOut = Math.min(1, Math.max(0, (d - t) / cf));
+    p.volume = MUSIC.muted ? 0 : Math.max(0, Math.min(1, MUSIC.volume * fadeIn * fadeOut));
+  }
+  const cur = MUSIC.players[MUSIC.active];
+  if (!cur.paused && isFinite(cur.duration)) {
+    const cf = Math.min(MUSIC.crossfade, cur.duration / 2);
+    if (cur.currentTime >= cur.duration - cf) {
+      const next = MUSIC.players[1 - MUSIC.active];
+      if (next.paused) {
+        next.currentTime = 0;
+        next.volume = 0;
+        next.play().catch(() => {});
+        MUSIC.active = 1 - MUSIC.active;
+      }
+    }
+  }
+}
+
+const INTRO_AUDIO = {
+  srcs: ['audio/trilhas_sonoras/intro_home.mp3'],
+  volume: 0.4,
+  audio: null, played: false
+};
+
+function playIntroAudio() {
+  if (INTRO_AUDIO.played) return;
+  INTRO_AUDIO.played = true;
+  let i = 0;
+  const a = new Audio();
+  INTRO_AUDIO.audio = a;
+  a.volume = Math.min(1, INTRO_AUDIO.volume * MUSIC.volume);
+  a.muted = MUSIC.muted;
+  a.addEventListener('error', () => {
+    if (++i < INTRO_AUDIO.srcs.length) { a.src = INTRO_AUDIO.srcs[i]; a.play().catch(() => {}); }
+    else assetFailed(INTRO_AUDIO.srcs.join(' | '));
+  });
+  a.src = INTRO_AUDIO.srcs[0];
+  a.play().catch(() => {});
+}
+
+const MENU_THEME = {
+  srcs: ['audio/trilhas_sonoras/theme_menu.mp3', 'audio/trilhas_sonoras/theme_menu.ogg', 'audio/trilhas_sonoras/theme_menu.wav'],
+  volume: 0.7,        
+  crossfade: 3,       
+  fadeTime: 2.5,      
+  fading: false, lastTick: 0,
+  src: null, master: 1, players: [], active: 0, started: false, stopped: false, tries: 0, timer: null
+};
+(function probeMenuTheme() {              
+  let i = 0;
+  const a = new Audio();
+  a.preload = 'auto';
+  watchAsset(a, 'loadeddata');
+  a.addEventListener('loadeddata', () => { MENU_THEME.src = MENU_THEME.srcs[i]; });
+  a.addEventListener('error', () => {
+    if (++i < MENU_THEME.srcs.length) a.src = MENU_THEME.srcs[i];
+    else assetFailed(MENU_THEME.srcs.join(' | '));
+  });
+  a.src = MENU_THEME.srcs[0];
+})();
+
+function startMenuTheme() {
+  if (MENU_THEME.started || MENU_THEME.stopped || !MENU_THEME.src || MENU_THEME.tries >= 5) return;
+  MENU_THEME.started = true;
+  MENU_THEME.tries++;
+  MENU_THEME.players = [0, 1].map(() => {
+    const a = new Audio(MENU_THEME.src);
+    a.preload = 'auto';
+    a.volume = 0;
+    return a;
+  });
+  MENU_THEME.active = 0;
+  MENU_THEME.players[0].play().catch(() => {
+    MENU_THEME.started = false; clearInterval(MENU_THEME.timer); MENU_THEME.players = [];
+  });
+  MENU_THEME.timer = setInterval(updateMenuTheme, 50);
+}
+
+function updateMenuTheme() {
+  if (!MENU_THEME.players.length) return;
+  const nowMs = performance.now();
+  const tickDt = Math.min(0.5, (nowMs - (MENU_THEME.lastTick || nowMs)) / 1000);
+  MENU_THEME.lastTick = nowMs;
+  if (MENU_THEME.fading) {                       
+    MENU_THEME.master = Math.max(0, MENU_THEME.master - tickDt / MENU_THEME.fadeTime);
+    if (MENU_THEME.master <= 0) { stopMenuTheme(); return; }
+  }
+  const base = MENU_THEME.volume * MUSIC.volume * MENU_THEME.master;
+  for (const p of MENU_THEME.players) {
+    if (p.paused || !isFinite(p.duration)) continue;
+    const cf = Math.min(MENU_THEME.crossfade, p.duration / 2);
+    const t = p.currentTime, d = p.duration;
+    const fadeIn  = Math.min(1, t / cf);
+    const fadeOut = Math.min(1, Math.max(0, (d - t) / cf));
+    p.volume = MUSIC.muted ? 0 : Math.max(0, Math.min(1, base * fadeIn * fadeOut));
+  }
+  const cur = MENU_THEME.players[MENU_THEME.active];
+  if (!cur.paused && isFinite(cur.duration)) {
+    const cf = Math.min(MENU_THEME.crossfade, cur.duration / 2);
+    if (cur.currentTime >= cur.duration - cf) {
+      const next = MENU_THEME.players[1 - MENU_THEME.active];
+      if (next.paused) {
+        next.currentTime = 0;
+        next.volume = 0;
+        next.play().catch(() => {});
+        MENU_THEME.active = 1 - MENU_THEME.active;
+      }
+    }
+  }
+}
+
+function fadeOutMenuTheme() { MENU_THEME.fading = true; }   
+
+function stopMenuTheme() {
+  MENU_THEME.stopped = true;
+  clearInterval(MENU_THEME.timer);
+  MENU_THEME.players.forEach(p => p.pause());
+  MENU_THEME.players = [];
+}
+
+const keys = {}, pressed = {};
+let cheatTestLights = false;
+let typeBuffer = '';
+
+addEventListener('keydown', e => {
+  const inGame = APP.state === 'game';
+  if (inGame) startMusic();
+  if (inGame && !CONFIG.showIntro) playIntroAudio();
+  if (e.code === 'KeyM' && !keys[e.code]) {
+    MUSIC.muted = !MUSIC.muted;
+    if (INTRO_AUDIO.audio) INTRO_AUDIO.audio.muted = MUSIC.muted;
+    setGeneratorMuted(MUSIC.muted);
+  }
+  if (!keys[e.code]) pressed[e.code] = true;
+  keys[e.code] = true;
+
+  if (e.shiftKey && e.key.length === 1) {
+    typeBuffer += e.key.toLowerCase();
+    if (typeBuffer.length > 7) typeBuffer = typeBuffer.slice(-7);
+    
+    if (typeBuffer.endsWith('luz')) {
+      cheatTestLights = !cheatTestLights;
+      if (cheatTestLights) {
+        showToast('Código da luz ativado', 4, 'center');
+      } else {
+        showToast('Código da luz desativado', 4, 'center');
+      }
+      typeBuffer = '';
+    }
+    
+    if (typeBuffer.endsWith('qdp')) {
+      typeBuffer = '';
+      if (inGame && fade.dir === 0 && !dialog.active && !pause.open && !intro.active) {
+        parentsDoorOpen = true;
+        if (sceneId !== 'quarto_pais') changeScene('quarto_pais', 150);
+        showToast('Código do Quarto dos pais ativado', 4, 'center');
+      }
+    }
+
+    if (typeBuffer === 'gerador') {
+      hasBasementKey = true;
+      parts.fusivel = true;
+      parts.vela = true;
+      parts.correia = true;
+      quest.partsActive = true;
+      showToast('Gerador liberado e peças obtidas!', 4, 'center');
+      typeBuffer = '';
+    }
+  }
+
+  if (['Space','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Tab'].includes(e.code)) e.preventDefault();
+  if (e.code === 'F1') { CONFIG.debug = !CONFIG.debug; e.preventDefault(); }
+});
+addEventListener('keyup', e => { 
+  keys[e.code] = false; 
+  if (!e.shiftKey) typeBuffer = '';
+});
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; typeBuffer = ''; });
+const left  = () => keys.ArrowLeft  || keys.KeyA;
+const right = () => keys.ArrowRight || keys.KeyD;
+const up    = () => keys.ArrowUp    || keys.KeyW;
+const down  = () => keys.ArrowDown  || keys.KeyS;
+const run   = () => keys.ShiftLeft  || keys.ShiftRight;
+const interactPressed = () => pressed.KeyE || pressed.Enter || pressed.Space;
+
+let hasBasementKey = false;
+const lampsOn = {};                                   // abajures do Quarto dos pais (ligados por padrão)
+const isLampOn = it => lampsOn[it.id] !== false;
+let parentsDoorOpen = false;   // porta emperrada do Quarto dos pais já foi arrombada
+
+const CROWBAR = { id:'pe_de_cabra', name:'Pé de cabra', desc:'Uma barra de ferro pesada e enferrujada. Serve para arrombar portas e gavetas emperradas.' };
+const hasCrowbar = () => inventory.tools.some(t => t.id === CROWBAR.id);
+
+const GEN_PARTS = {
+  fusivel: { name:'Fusível',          
+    found:['Na gaveta de baixo, enrolado num pano, há um fusível grande.'],
+    empty:['A gaveta está vazia agora.'] },
+  vela:    { name:'Vela de ignição',  
+    found:['Atrás de uma pilha de latas, você acha uma vela de ignição enferrujada.'],
+    empty:['Só restam latas vazias aqui.'] },
+  correia: { name:'Correia do motor', 
+    found:['Numa gaveta emperrada, uma correia de borracha ressecada.'],
+    empty:['A gaveta do aparador está vazia.'] }
+};
+const parts = { fusivel:false, vela:false, correia:false };
+const POWER_FLICKER = 2.4;
+const power = { on:false, flicker:0, afterDialogPending:false, soundStarted:false }; 
+const quest = { partsActive:false, exploreActive:false };
+const intro = { active:CONFIG.showIntro, t:0, leaving:false, alpha:1 };
+const toast = { text:'', sub:'', t:0, dur:0, pos:'top', dim:false };
+
+function showToast(text, secs = 4, pos = 'top', sub = '') {
+  toast.text = text;
+  toast.sub = sub;
+  toast.dim = text.startsWith('Objetivo:');   // missão nova: escurece um pouco a tela
+  toast.t = secs;
+  toast.dur = secs;
+  toast.pos = pos;
+  if (text.startsWith('Objetivo:')) {
+    playSound('objetivo');
+  }
+}
+
+function announcePickup(name) {
+  playSound('collected_item');
+  showToast('Você pegou: ' + name, 3, 'center');
+}
+
+const SCENES = {
+  sala: {
+    name: 'Corredor da Casa',
+    width: 3000,
+    edgeSigns: [{ side:'right', text:'Cozinha' }],   // placa no fim da parede: ali tem outro cenário
+    sky: ['#1b1d2e', '#2c2f4a'],
+    wall: '#3a3550',
+    floor: '#241f33',
+    spawnX: 200,
+    interactables: [
+      { type:'door', x:600,  w:70, h:150, label:'Porta do quarto', to:'quarto', spawnX:150, color:'#6b4a2f', yOffset:0 },
+      { type:'door', x:1800, w:70, h:150, id:'porta_porao', label:'Porta do porão', color:'#4a5f3a', sprite:'door_green', yOffset:0 },
+      { type:'stairs', x:2400, w:200, h:180, dir:'up', label:'Subir a escada', to:'andar2', spawnX:330, yOffset:0, sprite:'stairs_up' },
+      { type:'object', x:900, w:90, h:50, label:'Cômoda do Corredor', color:'#4a3a2a', yOffset:100,
+        lines:['Uma cômoda antiga de mogno.', 'As gavetas estão vazias.'] },
+      { type:'object', x:1200, w:50, h:60, sprite:'telephone', spriteOffsetY:12, wallCollider:true, label:'Telefone antigo', color:'#8a8a99', yOffset:0, musicPiece:'mola',
+        lines:['Um telefone antigo, de disco, sobre uma mesinha.', 'Está mudo... sem linha há muito tempo.'] },
+      { type:'object', x:2100, w:110, h:50, label:'Aparador', color:'#5a4a35', yOffset:100, give:'correia',
+        lines:['Um aparador de madeira escura com marcas de arranhão.'] }
+    ]
+  },
+  cozinha: {
+    name: 'Cozinha',
+    width: 1800,
+    edgeSigns: [{ side:'left', text:'Corredor da Casa' }],
+    sky: ['#1b1d2e', '#2c2f4a'],
+    wall: '#322d42',
+    floor: '#241f33',
+    spawnX: 150,
+    interactables: [
+      { type:'object', x:500, w:80, h:110, label:'Geladeira', color:'#a33', yOffset:0,
+        lines:['A geladeira está completamente silenciosa. Sem energia.', 'Melhor não abrir para não estragar o que sobrou.'] },
+      { type:'object', x:850, w:90, h:100, label:'Fogão', color:'#555', yOffset:0,
+        lines:['Um fogão antigo de quatro bocas.', 'Frio e sem eletricidade para acender.'] },
+      { type:'object', x:1250, w:120, h:120, id:'armarios_cozinha', label:'Armários da Cozinha', color:'#6b4a2f', yOffset:0,
+        lines:['Armários de cozinha empoeirados com louças velhas.'] },
+      { type:'object', x:680, w:100, h:50, label:'Bancada de Pia', color:'#3a3530', yOffset:100, musicPiece:'manivela',
+        lines:['Uma pia cheia de louça suja acumulada.'] },
+      { type:'object', x:1100, w:110, h:50, label:'Balcão', color:'#4a3a2a', yOffset:100, give:'vela',
+        lines:['Um balcão de apoio para mantimentos.'] },
+      { type:'object', x:1510, w:100, h:58, id:'comoda_cozinha', label:'Cômoda antiga', color:'#493324', yOffset:100,
+        lines:['Uma cômoda antiga, quase escondida entre os móveis da cozinha.', 'Você procura com cuidado entre papéis e panos dobrados...', 'No fundo da última gaveta, seus dedos encontram uma pequena chave.'], hiddenKeySpot:true }
+    ]
+  },
+  andar2: {
+    name: 'Andar de Cima',
+    width: 2400,
+    sky: ['#1b1d2e', '#2c2f4a'],
+    wall: '#332f47',
+    floor: '#241f33',
+    spawnX: 330,
+    interactables: [
+      { type:'stairs', x:150, w:200, h:90, dir:'down', label:'Descer a escada', to:'sala', spawnX:2400, yOffset:0 },
+      { type:'door', x:800, w:70, h:150, id:'porta_quarto_pais', label:'Quarto dos pais', color:'#6b4a2f', yOffset:0,
+        lines:['A porta está emperrada.', 'Há arranhões fundos na madeira... do lado de dentro.'] },
+      { type:'object', x:1400, w:90, h:110, label:'Retrato de família', color:'#6a5a3a', yOffset:0, musicPiece:'cilindro',
+        lines:['Um retrato de minha família coberto de poeira.', 'O rosto do papai foi riscado.'] },
+      { type:'object', x:1850, w:100, h:120, label:'Janela', color:'#4a5570', yOffset:0,
+        lines:['A janela está coberta por tábuas.', 'Apenas um fio pálido de luar atravessa as frestas.'] }
+    ]
+  },
+  quarto_pais: {
+    name: 'Quarto dos Pais',
+    width: 1500,
+    sky: ['#1f1a2a', '#32283d'],
+    wall: '#43344d',
+    floor: '#2a2032',
+    spawnX: 150,
+    interactables: [
+      { type:'door', x:150, w:70, h:150, label:'Sair do quarto', to:'andar2', spawnX:800, color:'#6b4a2f', yOffset:0 },
+      { type:'object', x:650, w:140, h:60, label:'Cama de casal', color:'#5a4a6a', yOffset:0,
+        lines:['A cama de casal está desfeita, como se alguém tivesse saído às pressas.', 'Os lençóis estão rasgados.'] },
+      { type:'object', x:70, w:34, h:96, id:'abajur_porta_esq', lamp:true, wallCollider:true, spriteOffsetY:14, label:'Abajur', color:'#6b5a4a', yOffset:0 },
+      { type:'object', x:290, w:34, h:96, id:'abajur_porta', lamp:true, wallCollider:true, spriteOffsetY:14, label:'Abajur', color:'#6b5a4a', yOffset:0 },
+      { type:'object', x:540, w:34, h:96, id:'abajur_cama_esq', lamp:true, wallCollider:true, spriteOffsetY:14, label:'Abajur', color:'#6b5a4a', yOffset:0 },
+      { type:'object', x:760, w:34, h:96, id:'abajur_cama_dir', lamp:true, wallCollider:true, spriteOffsetY:14, label:'Abajur', color:'#6b5a4a', yOffset:0 },
+      { type:'object', x:1030, w:34, h:96, id:'abajur_guarda_roupa', lamp:true, wallCollider:true, spriteOffsetY:14, label:'Abajur', color:'#6b5a4a', yOffset:0 },
+      { type:'object', x:1270, w:34, h:96, id:'abajur_guarda_roupa_dir', lamp:true, wallCollider:true, spriteOffsetY:14, label:'Abajur', color:'#6b5a4a', yOffset:0 },
+      { type:'object', x:1150, w:110, h:130, label:'Guarda-roupa', color:'#5a3f2a', yOffset:0, musicPiece:'bailarina',
+        lines:['Um guarda-roupa enorme, de portas entreabertas.', 'Só restam cabides vazios balançando no escuro.'] },
+      { type:'object', x:1406, w:60, h:48, id:'bau_quarto_pais', chest:true, label:'Baú', color:'#5a3a22', yOffset:100, spriteOffsetY:-30,
+        lines:['O baú da mamãe... Ela costumava guardar tantas coisas aqui. Sempre dizia que algumas lembranças eram preciosas demais para ficarem espalhadas.', 'Está trancado. Deve existir uma chave em algum lugar desta casa... mas onde ela teria escondido?'] }
+    ]
+  },
+  quarto: {
+    name: 'Quarto',
+    width: 1500,
+    sky: ['#2a1f2e', '#3d2c44'],
+    wall: '#4d3a55',
+    floor: '#2d2335',
+    spawnX: 150,
+    interactables: [
+      { type:'door', x:150, w:70, h:150, label:'Sair do quarto', to:'sala', spawnX:600, color:'#6b4a2f', yOffset:0 },
+      { type:'object', x:600, w:120, h:50, label:'Cama', color:'#5a6a9a', yOffset:0, musicPiece:'pente',
+        lines:['minha cama. Nada de dormir agora.'] },
+      { type:'object', x:1000, w:80, h:80, label:'Escrivaninha', color:'#7a5a3a', yOffset:0, give:'fusivel',
+        note:{ id:'carta_escrivaninha', title:'Carta da escrivaninha', text:'“Nunca toque a caixinha de música.”' } }
+    ]
+  },
+  porao: {
+    name: 'Porão',
+    width: 1500,
+    sky: ['#08080d', '#101017'],
+    wall: '#1a1820',
+    floor: '#121017',
+    spawnX: 150,
+    interactables: [
+      { type:'door', x:150, w:70, h:150, label:'Subir para a casa', to:'sala', spawnX:1800, color:'#4a5f3a', yOffset:0 },
+      { type:'object', x:800, w:100, h:90, id:'caixas_porao', label:'Caixas velhas', color:'#3a2a1a', yOffset:0,
+        lines:['Pilhas de caixas de papelão mofadas.', 'Há um som estranho de goteira vindo das sombras...'] },
+      { type:'object', id:'gerador', x:1200, w:88, h:74, label:'Gerador', sprite:'gerador', color:'#4a4f3a', spriteOffsetY:10, generatorCollider:true, yOffset:0 }
+    ]
+  }
+};
+
+const player = { x:200, vx:0, y:CONFIG.floorY + 30, vy:0, w:40, h:140, facing:1, anim:0, state:'idle' };
+const camera = { x:0 };
+let scene = SCENES.sala;
+let sceneId = 'sala';
+let nearest = null;
+
+const dialog = { active:false, lines:[], index:0, shown:0, onEnd:null, events:{} };
+const fade = { alpha:0, dir:0, callback:null };
+const chestKey = { found:false, introSeen:false, opened:false };
+
+/* Caixinha de música (dentro do baú da mamãe, quebrada). As 5 peças ficam em lugares que ainda não tinham nada:
+   telefone (corredor), pia (cozinha), retrato (andar de cima), guarda-roupa (quarto dos pais) e cama (quarto).
+   As peças só podem ser achadas depois que o jogador pega a caixinha no baú. */
+const MUSIC_PIECES = {
+  pente:     { name:'Pente metálico da caixinha', desc:'Uma lâmina fina de metal com dentes de tamanhos diferentes. É o que fazia a caixinha soar.',
+               found:['Entre o colchão e a cabeceira, algo metálico reflete a luz.', 'Uma lâmina fina, cheia de dentes de tamanhos diferentes. Parece o pente da caixinha de música.'],
+               empty:['Só restam o colchão e o cobertor amassado. Você já pegou o que havia aqui.'] },
+  manivela:  { name:'Manivela da caixinha', desc:'Uma pequena manivela de metal, um pouco torta. Dava corda na caixinha de música.',
+               found:['No fundo da pia, no meio da louça suja, alguma coisa pequena tilinta.', 'Uma manivela de metal, um pouco torta. É a da caixinha de música.'],
+               empty:['Só louça suja. Você já pegou o que havia aqui.'] },
+  mola:      { name:'Mola da caixinha', desc:'Uma mola fina e enferrujada. Ela dava energia ao mecanismo da caixinha de música.',
+               found:['Atrás do telefone, preso entre a mesinha e a parede, há um brilho fraco.', 'Uma mola fina, enferrujada. Parece ser do mecanismo da caixinha de música.'],
+               empty:['Só poeira atrás do telefone. Você já pegou o que havia aqui.'] },
+  cilindro:  { name:'Cilindro de pinos da caixinha', desc:'Um cilindro pequeno cheio de pinos. Guarda a melodia da caixinha de música.',
+               found:['Algo está preso no verso da moldura, escondido sob o papel.', 'Um pequeno cilindro cheio de pinos. É o coração da caixinha de música.'],
+               empty:['Só o verso empoeirado da moldura. Você já pegou o que havia aqui.'] },
+  bailarina: { name:'Bailarina da caixinha', desc:'Uma bailarininha de metal, com a tinta gasta. Ficava girando em cima da caixinha de música.',
+               found:['No chão do guarda-roupa, sob um cabide caído, algo pequeno reluz.', 'Uma bailarininha de metal, com a tinta gasta. O rosto quase se apagou.'],
+               empty:['Só cabides vazios. Você já pegou o que havia aqui.'] }
+};
+const musicBox = { taken:false, pieces:{ pente:false, manivela:false, mola:false, cilindro:false, bailarina:false } };
+const musicPiecesCount = () => Object.values(musicBox.pieces).filter(Boolean).length;
+const scare = { phase:'idle', t:0, x:0, startX:0, targetX:0, alpha:0, flash:0, triggered:false, dur:0.5, run:0, cut:false };
+// Ajustes da sombra: distância até o jogador (centro a centro), velocidade da corrida, tempo parada encarando, altura relativa.
+const SHADOW = { gap: 150, speed: 1500, stare: 0.9, height: 1.12, textColor: '#ff2a2a' };
+// Imagem do fantasma: tamanho do arquivo, ponto dos pés (centro da base) e para que lado ela olha (-1 = esquerda).
+// A altura na tela é a do jogador x SHADOW.height; para ele ficar mais baixo/alto, mude SHADOW.height.
+const GHOST = { w: 144, h: 205, cols: 5, frames: 25, fps: 12, topPad: 4, anchorX: 72, faces: -1, hover: 5 };
+
+function changeScene(id, spawnX) {
+  fade.dir = 1;
+  fade.callback = () => {
+    sceneId = id; scene = SCENES[id];
+    player.x = spawnX ?? scene.spawnX;
+    player.vx = 0; player.vy = 0;
+    player.y = CONFIG.floorY + 30;
+    camera.x = clamp(player.x - viewW()/2, 0, scene.width - viewW());
+    fade.dir = -1; fade.callback = null;
+  };
+}
+
+function bumpLockedDoor(lines) {
+  playSound('blocked_door');
+  startDialog(lines);
+}
+
+function interactWithItem(it) {
+  const lines = [...(it.lines || [])];
+  const events = {};
+  let onEnd = null;
+  if (it.note && addNote(it.note.id, it.note.title, it.note.text)) {
+    playSound('collected_item');
+    showToast('Nota coletada', 5, 'center', 'Algo foi escrito às pressas... abra o inventário (I) e leia a carta.');
+  }
+  if (it.give && quest.partsActive) {
+    const part = GEN_PARTS[it.give];
+    if (!parts[it.give]) {
+      lines.push(...part.found);
+      onEnd = () => { parts[it.give] = true; announcePickup(part.name); };
+    } else lines.push(...part.empty);
+  }
+  if (it.musicPiece && musicBox.taken) {
+    const mp = MUSIC_PIECES[it.musicPiece];
+    if (!musicBox.pieces[it.musicPiece]) {
+      lines.push(...mp.found);
+      const prev = onEnd;
+      onEnd = () => {
+        if (prev) prev();
+        musicBox.pieces[it.musicPiece] = true;
+        const n = musicPiecesCount(), total = Object.keys(MUSIC_PIECES).length;
+        playSound('collected_item');
+        showToast('Você pegou: ' + mp.name, 4, 'center',
+                  n >= total ? 'Você reuniu todas as peças da caixinha de música (' + n + '/' + total + ').' : 'Peças da caixinha de música: ' + n + '/' + total);
+      };
+    } else lines.push(...mp.empty);
+  }
+  if (!lines.length) { if (onEnd) onEnd(); return; }   // só coletou a nota: sem diálogo
+  startDialog(lines, onEnd, events);
+}
+
+function interactGenerator() {
+  if (!quest.partsActive) {
+    startDialog([
+      'Esse velho gerador deve ter alimentado a casa inteira um dia.',
+      'O motor está desmontado, faltam peças. Devem estar espalhadas pela casa.'
+    ], () => {
+      quest.partsActive = true;
+      showToast('Objetivo: Encontre as peças do gerador');
+    });
+    return;
+  }
+  if (power.on) {
+    startDialog(['O gerador funciona em ritmo constante.', 'A casa está com energia.']);
+    return;
+  }
+  const missing = Object.keys(GEN_PARTS).filter(k => !parts[k]).map(k => GEN_PARTS[k].name);
+  if (missing.length) {
+    startDialog(['O gerador está quebrado.', 'Faltam peças: ' + missing.join(', ') + '.']);
+  } else {
+    startDialog([
+      'Você encaixa o fusível, a vela e a correia.',
+      'O motor tosse... engasga... e pega de vez, estremecendo o piso do porão.',
+      'Um zumbido pesado ecoa pelas paredes.'
+    ], () => {
+      power.on = true;
+      power.flicker = POWER_FLICKER;
+      power.soundStarted = false; // Permite tocar o som de ligando_gerador
+      power.afterDialogPending = true; 
+    });
+  }
+}
+
+function beginShadowScare() {
+  if (scare.triggered) return;
+  scare.triggered = true;
+  scare.face = 1;
+  scare.sceneId = sceneId;                 // a sombra fica parada nesta cena
+  scare.y = player.y;                      // e nesta profundidade (eixo Y)
+  scare.dir = 1;
+  scare.phase = 'approach';
+  startGhostAppearanceAudio(); // som de aparição + início da ambiência contínua
+  scare.t = 0; scare.run = 0; scare.cut = false; scare.flash = 0;
+  // O jogador para e olha para a esquerda, de frente para onde a sombra vai aparecer.
+  player.facing = -1;
+  player.vx = player.vy = 0;
+  // A sombra para à ESQUERDA do jogador, na mesma profundidade, de frente para ele.
+  scare.targetX = Math.max(player.x - SHADOW.gap, 30);
+  // Ela surge fora da tela, pela esquerda, e corre até ali.
+  scare.startX = Math.min(camera.x - 90, scare.targetX - 260);
+  scare.x = scare.startX;
+  scare.alpha = 0;
+  scare.dur = clamp((scare.targetX - scare.startX) / SHADOW.speed, 0.38, 0.75);
+}
+
+// colors (opcional): { índiceDaFala: 'cor' }. As falas sem cor usam branco.
+/* ============================ A SOMBRA GUIA ============================
+   Depois de dizer "Me siga", a sombra leva o jogador até a cômoda da cozinha (onde está a chave do baú).
+   - Ela só anda enquanto o jogador anda; se ele para, ela para. Se ele fica muito para trás, ela espera.
+   - Ao chegar numa porta/saída ela some bem devagar (a opacidade cai até 0) e reaparece na cena seguinte.
+   - Ao chegar na cômoda ela fala, o jogador pergunta quem ela é, ela some e a energia volta. */
+const GUIDE = {
+  maxLead: 240,        // distância máxima (px) que ela se afasta do jogador antes de esperar por ele
+  gap: 140,            // distância à frente do jogador em que ela reaparece ao mudar de cena
+  minDist: 100,        // perto demais: abaixo disso ela se afasta do jogador...
+  comfort: 140,        // ...até chegar a esta distância confortável
+  fadeTime: 2.4,       // segundos para sumir completamente ao entrar numa porta
+  appearTime: 1.4,     // segundos para reaparecer na cena seguinte
+  vanishTime: 0.9,     // segundos para sumir no fim (junto com a volta da energia)
+  creep: 30,           // px/s que ela ainda avança "para dentro" da porta enquanto some
+  accel: 800,          // aceleração ao começar a andar (px/s²): sai do lugar com suavidade
+  brake: 2200,         // frenagem: quando o jogador para, ela para quase na hora (sem "travar" de repente)
+  reaction: 0.15,      // atraso para perceber que o jogador começou a andar / mudou de direção
+  lead: 150,           // distância que ela tenta manter à frente do jogador enquanto guia
+  turnRate: 9,         // velocidade do giro do corpo (1 = olhando para a direita, -1 = para a esquerda)
+  glanceDur: 0.9,      // duração de uma olhadinha para trás
+  doorPause: 0.5,      // pausa na porta antes de começar a sumir
+  seeMargin: 80,       // ao correr atrás do jogador, ela só para quando estiver pelo menos tantos px para dentro da tela
+  chaseBoost: 1.25,    // multiplicador da velocidade de corrida dela ao ir atrás do jogador
+  turnDelay: 0.22,     // pausa ao se virar (ela não "gira" instantaneamente)
+  lookBackAfter: 0.8,  // segundos com o jogador parado até ela se virar para olhá-lo
+  beckonIdle: 6,       // segundos com o jogador parado até ela chamá-lo com a mão
+  beckonLag: 2.2,      // segundos com o jogador ficando para trás até ela chamá-lo
+  slowDist: 140,       // perto da saída ela diminui o passo, como quem vai entrar na porta
+  catchUp: 1.2,        // se o jogador passa na frente dela, ela acelera para retomar a liderança
+  laneY: CONFIG.floorY + 30   // "faixa" livre do chão por onde ela anda, longe dos móveis do primeiro plano
+};
+const SHADE_POSE = { beckon: 0, glance: 0 };   // 0..1: braço levantado chamando o jogador (usado por paintShadowBody)
+const GUIDE_DRESSER_X = (SCENES.cozinha.interactables.find(i => i.id === 'comoda_cozinha') || { x: 1510 }).x;
+const GUIDE_ROUTE = [
+  { scene: 'quarto_pais', exitX: 150,                      to: 'andar2',  spawnX: 800  },
+  { scene: 'andar2',      exitX: 150,                      to: 'sala',    spawnX: 2400 },
+  { scene: 'sala',        exitX: SCENES.sala.width - 60,   to: 'cozinha', spawnX: 50   },
+  { scene: 'cozinha',     stopX: GUIDE_DRESSER_X - 120,    final: true }
+];
+const guideTarget = R => R.final ? R.stopX : R.exitX;
+const guide = { active: false, done: false, step: 0, state: 'follow', t: 0, moving: false, afterPending: false, doorScene: null, doorX: 0,
+               speed: 0, idleT: 0, lagT: 0, turnT: 0, beckon: 0, reactT: 0, intent: 'stop', glanceT: 0, glanceNext: 3, chasing: false, backing: false };   // speed/idleT/lagT/turnT/beckon: "cérebro" da sombra (não vão para o save)
+function guideResetBrain() {
+  guide.speed = 0; guide.idleT = 0; guide.lagT = 0; guide.turnT = 0; guide.beckon = 0;
+  guide.reactT = 0; guide.intent = 'stop'; guide.glanceT = 0; guide.glanceNext = 3; guide.chasing = false; guide.backing = false;
+  SHADE_POSE.beckon = 0; SHADE_POSE.glance = 0;
+}
+
+function startGuide() {
+  const i = GUIDE_ROUTE.findIndex(r => r.scene === scare.sceneId);
+  guide.active = true; guide.done = false; guide.step = i >= 0 ? i : 0;
+  guide.state = 'follow'; guide.t = 0; guide.moving = false; guideResetBrain();
+}
+
+// A sombra atravessou a porta: passa para a cena seguinte (invisível) e espera o jogador chegar lá.
+function guideAdvance() {
+  const R = GUIDE_ROUTE[guide.step];
+  guide.doorScene = R.scene; guide.doorX = R.exitX;   // onde ela atravessou: se o jogador ficar por perto, ela espera do outro lado
+  guide.step++;
+  const dir = Math.sign(guideTarget(GUIDE_ROUTE[guide.step]) - R.spawnX) || 1;
+  scare.sceneId = R.to;
+  scare.x = clamp(R.spawnX + dir * GUIDE.gap, 30, SCENES[R.to].width - 30);
+  scare.dir = dir; scare.face = dir; scare.alpha = 0;
+  guide.state = 'waiting'; guide.t = 0; guide.moving = false; guideResetBrain();
+}
+
+// O jogador foi para uma cena onde ela não está (voltou, ou foi para o lado contrário): ela vai junto.
+// Reaparece ao lado dele, já virada para onde a rota continua (em cenas fora da rota, só o acompanha).
+function guideJoin() {
+  const i = GUIDE_ROUTE.findIndex(r => r.scene === sceneId);
+  guide.step = i;                                   // -1 = cena fora da rota
+  const tgt = i >= 0 ? guideTarget(GUIDE_ROUTE[i]) : null;
+  const dir = tgt !== null ? (Math.sign(tgt - player.x) || 1) : (player.facing || 1);
+  scare.sceneId = sceneId;
+  scare.x = clamp(player.x + dir * GUIDE.gap, 30, scene.width - 30);
+  scare.dir = dir; scare.face = dir; scare.alpha = 0;
+  guide.state = 'waiting'; guide.t = 0; guide.moving = false; guideResetBrain();
+}
+
+function guideArrive() {
+  guide.state = 'arrived'; guide.moving = false; guideResetBrain();
+  scare.dir = player.x < scare.x ? -1 : 1;      // vira (suavemente) de frente para o jogador
+  const red = SHADOW.textColor;
+  startDialog([
+    'Olhe naquela direção.',
+    'O que tem lá?',
+    'Procure com cuidado. A chave deve estar por perto.',
+    'Você sabe exatamente onde ela está, não sabe?',
+    'Eu sei que está perto.',
+    'Então por que não pega você mesma?',
+    'Porque é você quem precisa encontrá-la.',
+    'E quando eu encontrar?',
+    'Vai abrir algo que está esperando por você há muito tempo.',
+    'Você ainda não respondeu quem é.',
+    '...'
+  ], () => guideVanish(), {}, { 0: red, 2: red, 4: red, 6: red, 8: red, 10: red });
+}
+
+// Ela some e a energia volta (mesmo efeito de luzes piscando de quando o gerador é ligado).
+function guideVanish() {
+  guide.state = 'vanish'; guide.t = 0;
+  power.on = true; power.flicker = POWER_FLICKER; power.soundStarted = false; power.afterDialogPending = false;
+  guide.afterPending = true;
+}
+
+function updateGuide(dt) {
+  // o corpo gira suavemente até a direção desejada (passa "de lado" no meio do giro)
+  if (scare.face === undefined) scare.face = scare.dir || 1;
+  scare.face = approach(scare.face, scare.dir || 1, GUIDE.turnRate * dt);
+  if (!guide.active || scare.phase !== 'done') return;
+  guide.moving = false;
+  SHADE_POSE.beckon = 0; SHADE_POSE.glance = 0;
+  const R = GUIDE_ROUTE[guide.step];
+
+  if (guide.state === 'vanish') {
+    guide.t += dt;
+    scare.alpha = Math.max(0, 1 - guide.t / GUIDE.vanishTime);
+    if (scare.alpha <= 0) { guide.active = false; guide.done = true; }
+    return;
+  }
+
+  if (sceneId !== scare.sceneId) {
+    // Ela já atravessou a porta e espera do outro lado. Se o jogador continua perto da porta, ela espera;
+    // se ele se afasta (vai para o lado contrário) ou vai para outra cena, ela volta e vai junto.
+    if (guide.state === 'waiting' && sceneId === guide.doorScene && Math.abs(player.x - guide.doorX) < 260) return;
+    guideJoin(); return;
+  }
+  if (guide.state === 'waiting') { guide.state = 'appearing'; guide.t = 0; }
+  if (guide.state === 'appearing') {
+    guide.t += dt;
+    scare.alpha = Math.min(1, guide.t / GUIDE.appearTime);
+    if (scare.alpha >= 1) guide.state = 'follow';
+    return;
+  }
+  if (dialog.active || fade.dir !== 0 || intro.active) { guide.speed = 0; return; }
+
+  if (guide.state === 'fading') {                        // entrando na porta: some devagar (o tempo corre sozinho)
+    const vxd = Math.abs(player.vx) > 30 ? Math.sign(player.vx) : 0;
+    const away = vxd !== 0 && vxd === Math.sign(player.x - scare.x) && Math.abs(player.x - scare.x) > GUIDE.maxLead * 0.6;
+    if (away && scare.alpha > 0.25) { guide.state = 'follow'; return; }   // ele foi para o lado contrário: ela desiste da porta e vai junto
+    guide.t += dt;
+    if (guide.t < GUIDE.doorPause) return;                // hesita um instante diante da porta antes de entrar
+    scare.alpha = Math.max(0, scare.alpha - dt / GUIDE.fadeTime);
+    if (player.state !== 'idle') {                       // ...mas só continua andando se o jogador anda
+      guide.moving = true;
+      scare.run += (GUIDE.creep * dt) / 45;
+      scare.x = clamp(scare.x + scare.dir * GUIDE.creep * dt, 10, scene.width - 10);
+    }
+    if (scare.alpha <= 0) guideAdvance();
+    return;
+  }
+
+  if (guide.state === 'follow') guideThink(R, dt);
+}
+
+/* ---------- Cérebro da sombra (só o estado "follow") ----------
+   PERCEBE:  se o jogador anda, o quão longe ele está, se ele está atrás ou à frente dela, há quanto tempo parou.
+   DECIDE:   ANDAR (guia) | ESPERAR (parada) | OLHAR PARA TRÁS (jogador parado ou atrasado) | ACENAR (demora demais).
+   AGE:      acelera e freia com suavidade, vira-se com uma pequena pausa, diminui o passo perto da saída,
+             anda pela faixa livre do chão e retoma a frente se o jogador passa por ela. */
+function guideThink(R, dt) {
+  if (scare.alpha < 1) scare.alpha = Math.min(1, scare.alpha + dt / 0.6);   // se desistiu de uma porta, volta a aparecer
+  const target = R ? guideTarget(R) : null;                  // R indefinido = cena fora da rota (só acompanha)
+  // Sentido da rota. Quando já está em cima do alvo (porta) a posição não diz mais nada, então vale o lado da cena onde fica a saída.
+  const atTarget = R ? Math.abs(target - scare.x) < 4 : false;
+  const routeDir = !R ? scare.dir : (atTarget ? (Math.sign(target - scene.width / 2) || -1) : Math.sign(target - scare.x));
+  const walking = player.state !== 'idle';
+  const pSpeed = player.state === 'run' ? CONFIG.runSpeed : CONFIG.walkSpeed;
+  const vxDir = Math.abs(player.vx) > 30 ? Math.sign(player.vx) : 0;
+  const dxp = player.x - scare.x, gapX = Math.abs(dxp);
+  const opposite = walking && vxDir !== 0 && (!R || vxDir === -routeDir);   // vai para o lado contrário da rota: ela vai junto
+  // anda no sentido da rota (ou só na vertical): é o que a faz guiar. Nos primeiros instantes do passo ele ainda não
+  // tem direção definida (vxDir = 0), então ela espera um pouco em vez de sair andando para o lado errado.
+  const routeWalk = walking && (vxDir === routeDir || (vxDir === 0 && Math.abs(player.vy) > 30));
+  const playerBehind = R ? (Math.sign(dxp) !== routeDir && gapX > 1) : false;
+  const lagging = !opposite && playerBehind && gapX > GUIDE.maxLead;
+  const ahead = (scare.x - player.x) * routeDir;                              // >0: ela está na frente dele (no sentido da rota)
+  const playerAhead = R ? (Math.sign(dxp) === routeDir && gapX > 1) : false;  // ele passou na frente dela
+
+  // Fora da tela? Se a câmera já não mostra a sombra (o jogador foi para longe), ela vai atrás dele
+  // e só desiste quando estiver bem visível de novo (histerese para não ficar oscilando na borda).
+  const camL = camera.x, camR = camera.x + viewW();
+  if (scare.x < camL - 10 || scare.x > camR + 10) guide.chasing = true;
+  else if (scare.x > camL + GUIDE.seeMargin && scare.x < camR - GUIDE.seeMargin) guide.chasing = false;
+
+  // memória: há quanto tempo o jogador está parado / ficando para trás
+  guide.idleT = walking ? 0 : guide.idleT + dt;
+  guide.lagT = lagging ? guide.lagT + dt : 0;
+
+  // intenção: ela percebe que o jogador começou a andar / mudou de direção com um pequeno atraso
+  // (parar, ao contrário, ela percebe na hora: a regra é parar quando ele para)
+  const intent = opposite ? 'opp' + vxDir : ((routeWalk && !lagging) ? 'route' : 'stop');
+  if (intent !== guide.intent) { guide.intent = intent; guide.reactT = intent === 'stop' ? 0 : GUIDE.reaction; }
+  if (guide.reactT > 0) guide.reactT -= dt;
+
+  // direção e velocidade desejadas
+  let moveDir = routeDir, vWant = 0;
+  if (opposite) {
+    // Acompanha: tenta ficar um pouco à frente do jogador, na direção em que ele está indo.
+    moveDir = vxDir;
+    const err = (player.x + vxDir * GUIDE.gap - scare.x) * vxDir;    // >0: está atrás do ponto ideal; <0: já passou
+    vWant = clamp(pSpeed + 3 * err, 0, pSpeed * 1.4);
+  } else if (R) {
+    if (routeWalk && !lagging) {
+      // Mantém uma distância confortável à frente dele: se ele chega perto ela alonga o passo, se ele fica
+      // para trás ela desacelera um pouco (e, se ele passa na frente, ela acelera para retomar a liderança).
+      vWant = clamp(pSpeed + 2.2 * (GUIDE.lead - ahead), pSpeed * 0.35, pSpeed * GUIDE.catchUp);
+      vWant *= 1 + 0.03 * Math.sin(performance.now() / 1000 * 1.7);        // leve variação de ritmo, para não ficar mecânica
+    }
+    const toGo = Math.abs(target - scare.x);
+    if (vWant > 0 && toGo < GUIDE.slowDist && ahead >= GUIDE.comfort) vWant *= clamp(0.45 + (toGo / GUIDE.slowDist) * 0.55, 0.45, 1);
+  }
+
+  // Espaço pessoal: se o jogador chega perto demais (ou ela é alcançada), ela se afasta andando até uma distância
+  // agradável. Não vale quando ele passa na frente dela andando (aí ela só precisa retomar a liderança).
+  const atWall = scare.x <= 40 || scare.x >= scene.width - 40;
+  if (!guide.chasing && !opposite && (!walking || !playerAhead) && gapX < GUIDE.minDist && !atWall) guide.backing = true;
+  else if (gapX >= GUIDE.comfort || guide.chasing || opposite || atWall || (walking && playerAhead)) guide.backing = false;
+  if (guide.backing) {
+    moveDir = Math.sign(scare.x - player.x) || routeDir;
+    vWant = walking ? Math.max(CONFIG.walkSpeed, pSpeed * 1.3) : CONFIG.walkSpeed;   // se ele vem andando, ela precisa ser mais rápida para abrir distância
+    guide.reactT = 0; guide.turnT = 0; scare.dir = moveDir;
+  }
+  if (guide.chasing) {                                                     // saiu da tela: corre atrás dele, sem hesitar
+    moveDir = Math.sign(dxp) || scare.dir;
+    vWant = CONFIG.runSpeed * GUIDE.chaseBoost;
+    guide.reactT = 0; guide.turnT = 0; scare.dir = moveDir;
+  }
+  if (guide.reactT > 0) vWant = 0;                                         // ainda percebendo o que ele fez
+
+  // virar-se leva um instante
+  if (guide.turnT > 0) { guide.turnT -= dt; vWant = 0; }
+  else if (vWant > 0 && scare.dir !== moveDir) { scare.dir = moveDir; guide.turnT = GUIDE.turnDelay; vWant = 0; }
+
+  guide.speed = approach(guide.speed, vWant, (vWant > guide.speed ? GUIDE.accel * (guide.chasing ? 2 : 1) : GUIDE.brake) * dt);
+
+  // parada: olha para o jogador e, se ele demora, chama com a mão
+  const stopped = guide.speed < 1 && vWant === 0;
+  if (stopped && guide.turnT <= 0 && (lagging || guide.idleT > GUIDE.lookBackAfter)) scare.dir = Math.sign(dxp) || scare.dir;
+  const callHim = !!R && stopped && ((lagging && guide.lagT > GUIDE.beckonLag) || guide.idleT > GUIDE.beckonIdle);
+  guide.beckon = approach(guide.beckon, callHim ? 1 : 0, dt * 2.5);
+  SHADE_POSE.beckon = guide.beckon;
+
+  // de vez em quando, enquanto guia, dá uma olhadinha por cima do ombro para ver se ele vem
+  if (guide.glanceT > 0) guide.glanceT -= dt;
+  else if (guide.speed > 60 && playerBehind && !opposite && !guide.chasing) {
+    guide.glanceNext -= dt;
+    if (guide.glanceNext <= 0) { guide.glanceT = GUIDE.glanceDur; guide.glanceNext = 3.5 + Math.random() * 3.5; }
+  }
+  SHADE_POSE.glance = guide.glanceT > 0 ? Math.sin(Math.PI * (1 - guide.glanceT / GUIDE.glanceDur)) : 0;
+
+  // anda
+  if (guide.speed > 0.5) {
+    const step = guide.speed * dt;
+    guide.moving = guide.speed > 8;
+    scare.run += step / 45;
+    scare.y = approach(scare.y ?? GUIDE.laneY, GUIDE.laneY, 70 * dt);
+    if (!opposite && !guide.chasing && !guide.backing && R && Math.abs(target - scare.x) <= step) {
+      scare.x = target; guide.speed = 0; guide.moving = false;
+      if (R.final) guideArrive(); else { guide.state = 'fading'; guide.t = 0; }
+    } else scare.x = clamp(scare.x + moveDir * step, 30, scene.width - 30);
+  }
+}
+
+function startDialog(lines, onEnd = null, events = {}, colors = {}) {
+  dialog.active = true; dialog.lines = lines; dialog.index = 0; dialog.shown = 0;
+  dialog.onEnd = onEnd; dialog.events = events; dialog.colors = colors;
+  enterDialogLine();
+}
+function enterDialogLine() {
+  const ev = dialog.events[dialog.index];
+  if (ev) ev();
+}
+function updateDialog(dt) {
+  const full = dialog.lines[dialog.index];
+  if (dialog.shown < full.length) dialog.shown = Math.min(full.length, dialog.shown + dt * 45);
+  if (interactPressed()) {
+    if (dialog.shown < full.length) dialog.shown = full.length;
+    else if (++dialog.index >= dialog.lines.length) {
+      dialog.active = false;
+      const cb = dialog.onEnd; dialog.onEnd = null;
+      if (cb) cb();
+    }
+    else { dialog.shown = 0; enterDialogLine(); }
+  }
+}
+
+const INTRO_DIALOG = {
+  done: false,
+  lines: [
+    'Faz tanto tempo... E ainda assim o cheiro é o mesmo. Madeira velha, poeira e silêncio está tomando conta desse lugar.',
+    'Essa casa está muito velha. O tempo não foi nada gentil com ela.',
+    'O papel de parede está descascando, o assoalho geme a cada passo... Parece até que ela me reconhece.',
+    'Ainda me lembro de quando eu corria por esses corredores, rindo alto, sem me preocupar com nada.',
+    'Era tudo tão cheio de vida aqui. Antes de...',
+    '...Bom. Isso não adianta agora.',
+    'A casa está sem energia.',
+    'Se o gerador ainda existe, deve estar lá embaixo, no porão. Preciso encontrá-lo e fazê-lo funcionar.',
+    'Só assim essa casa volta a ter luz. Melhor eu começar a procurar.'
+  ]
+};
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const approach = (v, target, step) => v < target ? Math.min(v + step, target) : Math.max(v - step, target);
+
+function fgShift(wx) {
+  const camCenter = camera.x + viewW() / 2;
+  return (wx - camCenter) * (CHANDELIER.parallax - 1);
+}
+
+function getColliders() {
+  const list = [];
+  for (const it of scene.interactables) {
+    if (it.yOffset > 0 && it.solid !== false) {
+      const sh = fgShift(it.x);
+      const dy = it.spriteOffsetY || 0;
+      list.push({ l: it.x + sh - it.w/2, r: it.x + sh + it.w/2, t: bottomY() + dy + CONFIG.colliderInset, b: bottomY() + dy + it.h });
+    }
+    if (it.wallCollider) {
+      const offsetY = it.spriteOffsetY || 0;
+      const drawY = CONFIG.floorY - it.h + offsetY;
+      list.push({ l: it.x - it.w/2, r: it.x + it.w/2, t: drawY, b: drawY + it.h });
+    }
+    // Colisor físico do gerador: estreito, junto aos pés e à base da máquina.
+    if (it.generatorCollider) {
+      const offsetY = it.spriteOffsetY || 0;
+      const footLine = CONFIG.floorY + offsetY;
+      list.push({
+        // Caixa de colisão reduzida para acompanhar a base visível do sprite.
+        l: it.x - it.w * 0.34,
+        r: it.x + it.w * 0.34,
+        t: footLine - 3,
+        b: footLine + 13
+      });
+    }
+  }
+  return list;
+}
+function footHits(c) {
+  return player.x + CONFIG.footW/2 > c.l && player.x - CONFIG.footW/2 < c.r &&
+         player.y > c.t && player.y - CONFIG.footD < c.b;
+}
+
+function update(dt) {
+  if (fade.dir !== 0) {
+    fade.alpha += fade.dir * dt * 3;
+    if (fade.dir === 1 && fade.alpha >= 1) { fade.alpha = 1; fade.callback && fade.callback(); }
+    if (fade.dir === -1 && fade.alpha <= 0) { fade.alpha = 0; fade.dir = 0; }
+  }
+  
+  if (power.flicker > 0) {
+    power.flicker = Math.max(0, power.flicker - dt);
+    // Toca o áudio de ligando_gerador quando as luzes estão piscando
+    if (!power.soundStarted) {
+      power.soundStarted = true;
+      playSound('ligando_gerador');
+    }
+  }
+
+  // Atualiza o som contínuo do gerador (espaço, loop, volume e corte ao sair do porão)
+  updateGeneratorAudio(dt);
+
+  if (guide.afterPending && guide.done && power.on && power.flicker === 0 && !dialog.active && fade.dir === 0) {
+    guide.afterPending = false;
+    startDialog([
+      'O que... foi isso?',
+      'Ela simplesmente sumiu, e a luz voltou do nada.',
+      'O que foi que aconteceu aqui?'
+    ]);
+  }
+  if (power.on && power.flicker === 0 && power.afterDialogPending && !dialog.active && fade.dir === 0) {
+    power.afterDialogPending = false;
+    startDialog([
+      'Pronto... a energia finalmente voltou.',
+      'Agora consigo enxergar os cantos mais escuros e andar pela casa com bem mais liberdade.',
+      'Mas esse silêncio... ainda parece que tem algo me observando.'
+    ], () => {
+      quest.exploreActive = true;
+      showToast('Objetivo: Explore a casa', 4, 'center');
+    });
+  }
+
+  if (toast.t > 0) toast.t = Math.max(0, toast.t - dt);
+  if (intro.active) {
+    intro.t += dt;
+    if (!intro.leaving && intro.t > 2.5 && Object.keys(pressed).length > 0) { intro.leaving = true; playIntroAudio(); }
+    if (intro.leaving) {
+      intro.alpha -= dt * 1.2;
+      if (intro.alpha <= 0) { intro.alpha = 0; intro.active = false; }
+    }
+  }
+  if (!INTRO_DIALOG.done && !intro.active && fade.dir === 0 && !dialog.active) {
+    INTRO_DIALOG.done = true;
+    startDialog(INTRO_DIALOG.lines, () => showToast('Objetivo: Encontre o gerador', 4, 'center'));
+  }
+  const locked = dialog.active || fade.dir !== 0 || intro.active || (scare.phase !== 'idle' && scare.phase !== 'done');
+
+  if (dialog.active) updateDialog(dt);
+
+  if (scare.phase !== 'idle' && scare.phase !== 'done') {
+    scare.t += dt;
+    if (scare.phase === 'approach') {
+      const k = clamp(scare.t / scare.dur, 0, 1);
+      scare.x = scare.startX + (scare.targetX - scare.startX) * (1 - Math.pow(1 - k, 2.2));   // chega correndo e freia
+      scare.alpha = Math.min(1, scare.t / 0.08);
+      scare.run += dt * 4.8 * Math.pow(1 - k, 1.2);                                           // as pernas desaceleram junto
+      if (k >= 1) { scare.phase = 'stare'; scare.t = 0; scare.x = scare.targetX; scare.alpha = 1; }
+    } else if (scare.phase === 'stare') {
+      // Parada de frente para o jogador, encarando.
+      if (scare.t >= SHADOW.stare) { scare.phase = 'flash'; scare.t = 0; }
+    } else if (scare.phase === 'flash') {
+      // A tela pisca em preto; no segundo preto a energia cai e a sombra já não está mais lá.
+      if (!scare.cut && scare.t >= 0.26) {
+        scare.cut = true;
+        power.on = false; power.flicker = 0; power.afterDialogPending = false;
+      }
+      if (scare.t >= 0.56) {
+        scare.phase = 'done'; scare.t = 0;
+        // Primeiro encontro: a presença conhece a casa e o protagonista,
+        // mas evita revelar quem é. Ao terminar, começa a conduzi-lo pela casa.
+        startDialog([
+          'Quem é você?',
+          '...',
+          'Estou falando com você.',
+          'Eu sei.',
+          'Então poderia responder?',
+          'Você não deveria estar aqui.',
+          'Engraçado. Eu estava pensando a mesma coisa.',
+          'Esta casa mudou muito.',
+          'É... faz bastante tempo desde a última vez que estive aqui.',
+          'Algumas coisas continuam exatamente como eram.',
+          'Não sei se isso é bom ou ruim.',
+          'Depende do que você ainda consegue lembrar.',
+          'Eu passei boa parte da minha infância aqui. É estranho voltar depois de tanto tempo.',
+          'Imagino que seja.',
+          'Você conhecia este lugar?',
+          'Mais do que gostaria.',
+          'Você morava aqui?',
+          'Não estamos aqui para falar sobre mim.',
+          'Certo... então sabe como posso sair daqui?',
+          'Talvez.',
+          'Talvez?',
+          'Antes, precisamos encontrar uma coisa.',
+          'Que coisa?',
+          'Uma chave.',
+          'Uma chave? É só isso?',
+          'Ela abre algo que você precisa ver.',
+          'E o que seria?',
+          'Você vai descobrir.',
+          'Você sempre fala desse jeito?',
+          'De que jeito?',
+          'Como se soubesse de tudo, mas não pudesse contar nada.',
+          'Algumas coisas precisam ser lembradas. Não explicadas.',
+          'Tenho a impressão de que já ouvi isso antes...',
+          'Talvez tenha.',
+          'O que isso significa?',
+          'Venha. Vou mostrar onde procurar.'
+        ], () => startGuide(), {}, { 1: SHADOW.textColor, 3: SHADOW.textColor, 5: SHADOW.textColor, 7: SHADOW.textColor, 9: SHADOW.textColor, 11: SHADOW.textColor, 13: SHADOW.textColor, 15: SHADOW.textColor, 17: SHADOW.textColor, 19: SHADOW.textColor, 21: SHADOW.textColor, 23: SHADOW.textColor, 25: SHADOW.textColor, 27: SHADOW.textColor, 29: SHADOW.textColor, 31: SHADOW.textColor, 33: SHADOW.textColor, 35: SHADOW.textColor });
+      }
+    }
+  }
+
+  let dirX = 0, dirY = 0;
+  if (!locked) {
+    dirX = (right() ? 1 : 0) - (left() ? 1 : 0);
+    dirY = (down() ? 1 : 0) - (up() ? 1 : 0);
+  }
+  const diag = (dirX !== 0 && dirY !== 0) ? 0.85 : 1;
+  const maxSpeed = run() ? CONFIG.runSpeed : CONFIG.walkSpeed;
+
+  if (dirX !== 0) {
+    player.vx = approach(player.vx, dirX * maxSpeed * diag, CONFIG.accel * dt);
+    player.facing = dirX;
+  } else {
+    player.vx = approach(player.vx, 0, CONFIG.friction * dt);
+  }
+  if (dirY !== 0) {
+    player.vy = approach(player.vy, dirY * maxSpeed * CONFIG.depthSpeed * diag, CONFIG.accel * dt);
+  } else {
+    player.vy = approach(player.vy, 0, CONFIG.friction * dt);
+  }
+
+  const colliders = getColliders();
+  player.x = clamp(player.x + player.vx * dt, player.w/2, scene.width - player.w/2);
+  for (const c of colliders) {
+    if (footHits(c)) {
+      player.x = player.vx >= 0 ? c.l - CONFIG.footW/2 : c.r + CONFIG.footW/2;
+      player.vx = 0;
+    }
+  }
+  player.x = clamp(player.x, player.w/2, scene.width - player.w/2);
+  player.y = clamp(player.y + player.vy * dt, CONFIG.walkMinY, CONFIG.walkMaxY);
+  for (const c of colliders) {
+    if (footHits(c)) {
+      player.y = player.vy >= 0 ? c.t : c.b + CONFIG.footD;
+      player.vy = 0;
+    }
+  }
+  if (player.x <= player.w/2 && player.vx < 0) player.vx = 0;
+  if (player.x >= scene.width - player.w/2 && player.vx > 0) player.vx = 0;
+  if (player.y === CONFIG.walkMinY && player.vy < 0) player.vy = 0;
+  if (player.y === CONFIG.walkMaxY && player.vy > 0) player.vy = 0;
+
+  if (fade.dir === 0 && !locked) {
+    if (sceneId === 'sala' && player.x >= scene.width - player.w/2) {
+      changeScene('cozinha', 50);
+    } else if (sceneId === 'cozinha' && player.x <= player.w/2) {
+      changeScene('sala', SCENES.sala.width - 50);
+    }
+  }
+
+  const speedX = Math.abs(player.vx);
+  const speed = Math.hypot(player.vx, player.vy);
+  player.state = speed < 5 ? 'idle' : (speed > CONFIG.walkSpeed + 20 ? 'run' : 'walk');
+  player.anim += (speed * dt) / CONFIG.strideLength;
+  updateGuide(dt);
+  updateGhostAudio(dt);
+
+  if (player.state !== 'idle' && !locked) {
+    walkAudio.volume = Math.min(1, 0.5 * CONFIG.sfxVolume);
+    walkAudio.playbackRate = player.state === 'run' ? 1.35 : 1.0;
+    
+    if (walkAudio.paused) walkAudio.play().catch(() => {});
+    else loopWalkAudio();
+  } else {
+    if (!walkAudio.paused) {
+      walkAudio.pause();
+      walkAudio.currentTime = 0;
+    }
+  }
+
+  const target = clamp(player.x + player.facing * CONFIG.camLookAhead * (speedX / CONFIG.runSpeed) - viewW()/2,
+                       0, Math.max(0, scene.width - viewW()));
+  camera.x += (target - camera.x) * Math.min(1, CONFIG.camLerp * dt);
+
+  nearest = null;
+  let best = CONFIG.interactRange;
+  const nearWall = (player.y - CONFIG.floorY) <= CONFIG.interactDepth;
+  for (const it of scene.interactables) {
+    const isBottom = it.yOffset > 0;
+    const reachable = isBottom ? player.y >= bottomY() + (it.spriteOffsetY || 0) - 30 : nearWall;
+    if (!reachable) continue;
+    const d = Math.abs(it.x + (isBottom ? fgShift(it.x) : 0) - player.x);
+    if (d < best) { best = d; nearest = it; }
+  }
+
+  if (!locked && nearest && interactPressed()) {
+    if (nearest.id === 'porta_porao') {
+      if (!hasBasementKey) {
+        bumpLockedDoor(['Está trancada.', ' Preciso encontrar a chave do porão.']);
+      } else {
+        playSound('door_open');
+        changeScene('porao', 150);
+      }
+    } else if (nearest.id === 'bau_quarto_pais') {
+      if (chestKey.opened && !musicBox.taken) {
+        startDialog([
+          'Dentro do baú, entre lembranças antigas, há algo embrulhado em um pano desbotado.',
+          'É uma caixinha de música. A caixinha da mamãe.',
+          'Está quebrada: a tampa está solta, a manivela sumiu e faltam peças do mecanismo.',
+          'Acho que são cinco peças. Devem estar espalhadas pela casa.'
+        ], () => {
+          musicBox.taken = true;
+          playSound('collected_item');
+          showToast('Objetivo: Encontre as 5 peças da caixinha de música', 5, 'top', 'A caixinha quebrada está no inventário (I).');
+        });
+      } else if (chestKey.opened) {
+        startDialog(['O baú está aberto. Lá dentro, só restaram lembranças antigas e um cheiro de madeira guardada.']);
+      } else if (!chestKey.found) {
+        if (!chestKey.introSeen) {
+          chestKey.introSeen = true;
+          startDialog(nearest.lines, () => beginShadowScare());
+        } else {
+          startDialog(['A fechadura continua firme. Ainda preciso encontrar a chave.']);
+        }
+      } else {
+        startDialog(['A chave encaixa na fechadura. Depois de uma pequena resistência, o mecanismo finalmente cede.', 'O baú se abre com um rangido baixo.', 'Há algo embrulhado em um pano lá dentro.'], () => { chestKey.opened = true; playSound('collected_item'); showToast('Baú destrancado', 3, 'center'); });
+      }
+    } else if (nearest.id === 'comoda_cozinha') {
+      if (!chestKey.found) {
+        startDialog(nearest.lines, () => { chestKey.found = true; announcePickup('Chave do baú'); });
+      } else {
+        startDialog(['Você já revistou essa cômoda. Não há mais nada aqui.']);
+      }
+    } else if (nearest.id === 'armarios_cozinha') {
+      if (!hasBasementKey) {
+        startDialog(['Você revira os armários entre pratos empoeirados...'],
+                    () => { hasBasementKey = true; announcePickup('Chave do Porão'); });
+      } else {
+        startDialog(['Os armários estão vazios.', 'Você já pegou a chave que estava aqui.']);
+      }
+    } else if (nearest.id === 'gerador') {
+      interactGenerator();
+    } else if (nearest.id === 'caixas_porao' && power.on) {
+      if (!hasCrowbar()) {
+        startDialog(['Agora com a luz dá para ver melhor entre as caixas...', 'Há uma barra de ferro enferrujada escondida atrás delas.'],
+                    () => { addTool(CROWBAR.id, CROWBAR.name, CROWBAR.desc); announcePickup(CROWBAR.name); });
+      } else {
+        startDialog(['Só restam caixas mofadas.', 'Você já pegou o que havia de útil aqui.']);
+      }
+    } else if (nearest.lamp) {
+      lampsOn[nearest.id] = !isLampOn(nearest);
+    } else if (nearest.id === 'porta_quarto_pais' && !parentsDoorOpen) {
+      if (!hasCrowbar()) {
+        bumpLockedDoor(nearest.lines);
+      } else {
+        startDialog(['Você força o pé de cabra na fresta da porta...', 'A madeira range, estala... e cede.'], () => {
+          parentsDoorOpen = true;
+          playSound('door_open');
+          showToast('Porta do Quarto dos pais aberta', 3, 'center');
+        });
+      }
+    } else if (nearest.id === 'porta_quarto_pais' && parentsDoorOpen) {
+      playSound('door_open');
+      changeScene('quarto_pais', 150);
+    } else {
+      const sfx = nearest.sound ?? ((nearest.type === 'door' && nearest.to) ? 'door_open' : null);
+      if (sfx) playSound(sfx);
+
+      if ((nearest.type === 'door' || nearest.type === 'stairs') && nearest.to) changeScene(nearest.to, nearest.spawnX);
+      else if (nearest.lines || nearest.give || nearest.note) interactWithItem(nearest);
+    }
+  }
+
+  for (const k in pressed) delete pressed[k];
+}
+
+function drawBackground() {
+  const img = (sceneId === 'porao' && IMAGES.wall_porao) ? IMAGES.wall_porao : IMAGES.wall;
+  if (!img) {
+    ctx.fillStyle = scene.wall;
+    ctx.fillRect(0, 0, viewW() + 2, CONFIG.floorY);
+    return;
+  }
+  const tw = img.width, camX = Math.round(camera.x);
+  let x = -(((camX % tw) + tw) % tw);
+  for (; x < viewW() + 2; x += tw) ctx.drawImage(img, x, 0, tw, CONFIG.floorY);
+}
+
+const FLOOR = { tileW:160, rowH:20, rows:5, offsets:[0, 61, 117, 23, 89] };
+function drawFloor() {
+  const img = (sceneId === 'porao' && IMAGES.floor_porao) ? IMAGES.floor_porao : IMAGES.floor;
+  if (!img) {
+    ctx.fillStyle = scene.floor;
+    ctx.fillRect(camera.x, CONFIG.floorY, viewW() + 2, H - CONFIG.floorY);
+    return;
+  }
+  const camX = Math.floor(camera.x);
+  for (let r = 0; r < FLOOR.rows; r++) {
+    const off = FLOOR.offsets[r];
+    let x = Math.floor((camX - off) / FLOOR.tileW) * FLOOR.tileW + off;
+    for (; x < camX + viewW() + 2; x += FLOOR.tileW) {
+      ctx.drawImage(img, 0, r * FLOOR.rowH, FLOOR.tileW, FLOOR.rowH,
+                    x, CONFIG.floorY + r * FLOOR.rowH, FLOOR.tileW, FLOOR.rowH);
+    }
+  }
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.fillRect(camX, CONFIG.floorY, viewW() + 2, 3);
+}
+
+// Nome do cenário vizinho: aparece (fade) quando o jogador chega perto do fim do cenário, indicando que ali não é uma parede.
+const EDGE_SIGN = { showDist: 320, fullDist: 130, y: 100 };
+function drawEdgeSigns() {
+  if (fade.dir !== 0 || dialog.active) return;
+  for (const sg of (scene.edgeSigns || [])) {
+    const d = sg.side === 'right' ? scene.width - player.x : player.x;
+    const a = clamp((EDGE_SIGN.showDist - d) / (EDGE_SIGN.showDist - EDGE_SIGN.fullDist), 0, 1);
+    if (a <= 0) continue;
+
+    ctx.save();
+    ctx.translate(-Math.round(camera.x), 0);
+    ctx.globalAlpha = a;
+    const label = sg.text.toUpperCase();
+    const toRight = sg.side === 'right';
+    const aw = 16, gap = 10, edge = 24;
+    const y = CONFIG.floorY - EDGE_SIGN.y;
+    const nudge = Math.sin(performance.now() / 260) * 3 * (toRight ? 1 : -1);   // seta "empurrando" para o lado da saída
+    const ax = (toRight ? scene.width - edge - aw / 2 : edge + aw / 2) + nudge;
+
+    ctx.lineJoin = 'round'; ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,0.9)';
+    ctx.font = 'bold 18px monospace'; ctx.textBaseline = 'middle';
+    ctx.textAlign = toRight ? 'right' : 'left';
+    const tx = toRight ? scene.width - edge - aw - gap : edge + aw + gap;
+    ctx.strokeText(label, tx, y); ctx.fillStyle = '#fff'; ctx.fillText(label, tx, y);
+
+    ctx.beginPath();                                          // seta
+    if (toRight) { ctx.moveTo(ax - aw / 2, y - 9); ctx.lineTo(ax + aw / 2, y); ctx.lineTo(ax - aw / 2, y + 9); }
+    else         { ctx.moveTo(ax + aw / 2, y - 9); ctx.lineTo(ax - aw / 2, y); ctx.lineTo(ax + aw / 2, y + 9); }
+    ctx.closePath();
+    ctx.stroke(); ctx.fillStyle = '#ffdc78'; ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawStairs(it) {
+  const x0 = Math.round(it.x - it.w / 2), base = CONFIG.floorY;
+  const VOID = '#0b0911', RISER = '#3a281c', TREAD = '#7a5a3f', SHADE = '#241812', RAIL = '#2a1d14';
+
+  if (it.dir === 'down') {
+    ctx.fillStyle = VOID; ctx.fillRect(x0, base - 120, it.w, 120);
+    ctx.fillStyle = RAIL;  ctx.fillRect(x0 - 4, base - it.h, it.w + 8, 6);
+    for (let px = x0; px <= x0 + it.w - 4; px += 20) ctx.fillRect(px, base - it.h, 4, it.h);
+    ctx.fillStyle = TREAD; ctx.fillRect(x0 - 4, base - it.h, it.w + 8, 2);
+    return;
+  }
+
+  const steps = 9, sw = Math.floor(it.w / steps), stepH = Math.round(it.h / steps);
+  ctx.fillStyle = VOID; ctx.fillRect(x0, base - it.h - 60, it.w, it.h + 60);
+  for (let i = 0; i < steps; i++) {
+    const sx = x0 + i * sw, sh = (i + 1) * stepH;
+    ctx.fillStyle = RISER; ctx.fillRect(sx, base - sh, sw, sh);
+    ctx.fillStyle = TREAD; ctx.fillRect(sx, base - sh, sw, 4);
+    ctx.fillStyle = SHADE; ctx.fillRect(sx, base - sh + 4, 2, sh - 4);
+    ctx.fillStyle = RAIL;
+    ctx.fillRect(sx, base - sh - 46, sw, 4);
+    if (i % 2 === 0) ctx.fillRect(sx + Math.floor(sw / 2) - 1, base - sh - 46, 3, 46);
+  }
+}
+
+const CHANDELIER = {
+  spacing: 400,      
+  parallax: 1.25,    
+  scale: 1.25,       
+  sway: 0.035,       
+  width: 40,         
+  height: 60
+};
+const chandelierSway = { v: 0 };
+
+function drawCeilingChandeliers() {
+  if (sceneId === 'porao' || sceneId === 'quarto_pais') return;   // porão e quarto dos pais não têm lustres (o quarto usa abajures)
+  const C = CHANDELIER;
+  const camX = Math.round(camera.x);
+  const screenW = viewW();
+  const camCenter = camX + screenW / 2;
+  const topY = Math.round(H - H / CONFIG.zoom) + 14; 
+
+  const anchorY = topY - 14; 
+  const targetSway = -clamp(player.vx / CONFIG.runSpeed, -1, 1) * C.sway;
+  chandelierSway.v += (targetSway - chandelierSway.v) * 0.04;
+  const t = performance.now() / 1000;
+
+  const half = screenW / (2 * C.parallax) + 120;
+  const startIdx = Math.floor((camCenter - half) / C.spacing);
+  const endIdx = Math.ceil((camCenter + half) / C.spacing);
+
+  const isLit = cheatTestLights || (power.on && lightingFactor() === 0);
+  const lustreImg = isLit ? IMAGES['lustre_aceso'] : IMAGES['lustre_apagado'];
+
+  for (let i = startIdx; i <= endIdx; i++) {
+    const wx = i * C.spacing;
+    if (wx < 0 || wx > scene.width) continue;
+
+    const x = Math.round(camCenter + (wx - camCenter) * C.parallax);
+    const idle = Math.sin(t * 0.85 + i * 1.7) * 0.006; 
+
+    ctx.save();
+    ctx.translate(x, anchorY);
+    ctx.rotate(chandelierSway.v + idle);
+
+    ctx.fillStyle = '#1a1a24';
+    ctx.fillRect(-2, -90, 4, 90);
+
+    if (lustreImg && lustreImg.complete && lustreImg.naturalWidth !== 0) {
+      const iw = C.width * C.scale;
+      const ih = C.height * C.scale;
+      ctx.drawImage(lustreImg, -iw / 2, 0, iw, ih);
+    } else {
+      ctx.scale(C.scale, C.scale);
+      ctx.fillStyle = '#4a4033';
+      ctx.fillRect(-14, 0, 28, 12);
+      ctx.fillStyle = '#d4af37';
+      ctx.fillRect(-10, 7, 20, 4);
+      ctx.fillStyle = '#2e271f';
+      ctx.fillRect(-14, 10, 28, 2);
+
+      if (isLit) {
+        ctx.fillStyle = '#fffaaa';
+        ctx.shadowColor = '#ffee55';
+        ctx.shadowBlur = 15;
+      } else {
+        ctx.fillStyle = '#444';
+        ctx.shadowBlur = 0;
+      }
+      ctx.beginPath();
+      ctx.arc(0, 15, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+    ctx.restore();
+  }
+}
+
+function drawChest(it, topY) {
+  // Baú de lado (perfil): a frente (fechadura) fica virada para a esquerda, para o jogador.
+  const x = Math.round(it.x), w = it.w, h = it.h;
+  const l = x - w/2, r = x + w/2, base = topY + h;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';              // sombra no chão
+  ctx.beginPath(); ctx.ellipse(x, base, w/2 + 4, 5, 0, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#4e321d';                       // lateral do corpo
+  ctx.fillRect(l, topY + 18, w, h - 18);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';              // tábuas (horizontais, vistas de lado)
+  ctx.fillRect(l, topY + 30, w, 2);
+  ctx.fillRect(l, topY + 40, w, 2);
+  ctx.fillStyle = '#5f3e22';                       // lateral da tampa (arco visto de lado)
+  ctx.beginPath();
+  ctx.moveTo(l, topY + 20);
+  ctx.lineTo(l, topY + 12);
+  ctx.quadraticCurveTo(l + 2, topY, x, topY);
+  ctx.quadraticCurveTo(r - 2, topY, r, topY + 12);
+  ctx.lineTo(r, topY + 20);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.10)';        // brilho no topo
+  ctx.fillRect(l + 10, topY + 3, w - 20, 2);
+  ctx.fillStyle = '#2a1a0e';                       // junção tampa/corpo
+  ctx.fillRect(l, topY + 19, w, 2);
+  ctx.fillStyle = '#3b3b44';                       // cintas de ferro (verticais, na lateral)
+  ctx.fillRect(l + 10, topY + 3, 6, h - 3);
+  ctx.fillRect(r - 16, topY + 3, 6, h - 3);
+  ctx.fillStyle = '#6b4627';                       // faixa da frente (lado esquerdo, virado para o jogador)
+  ctx.fillRect(l, topY + 10, 7, h - 10);
+  ctx.fillStyle = '#b9993f';                       // fechadura saindo da frente
+  ctx.fillRect(l - 3, topY + 16, 6, 12);
+  ctx.fillStyle = '#1a1208';
+  ctx.fillRect(l - 1, topY + 20, 2, 5);
+}
+
+function drawLamp(it, topY) {
+  const on = isLampOn(it) && power.on;
+  const x = Math.round(it.x), baseY = topY + it.h;
+  ctx.fillStyle = '#2b2118';                       // base
+  ctx.fillRect(x - 13, baseY - 7, 26, 7);
+  ctx.fillStyle = '#4a3a28';
+  ctx.fillRect(x - 9, baseY - 11, 18, 4);
+  ctx.fillStyle = '#3a2d20';                       // haste
+  ctx.fillRect(x - 2, topY + 30, 4, it.h - 40);
+  const shadeTop = topY + 4, shadeH = 30;          // cúpula (trapézio)
+  ctx.save();
+  if (on) { ctx.shadowColor = '#ffcf70'; ctx.shadowBlur = 22; }
+  ctx.fillStyle = on ? '#ffe3a0' : '#6b5a4a';
+  ctx.beginPath();
+  ctx.moveTo(x - 11, shadeTop);
+  ctx.lineTo(x + 11, shadeTop);
+  ctx.lineTo(x + 21, shadeTop + shadeH);
+  ctx.lineTo(x - 21, shadeTop + shadeH);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = on ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.25)';   // brilho / sombra na cúpula
+  ctx.fillRect(x - 3, shadeTop + 3, 6, shadeH - 6);
+}
+
+function drawInteractable(it) {
+  if (it.yOffset && it.yOffset > 0) {
+    ctx.save();
+    ctx.translate(Math.round(fgShift(it.x)), 0);
+    drawInteractableRaw(it);
+    ctx.restore();
+  } else {
+    drawInteractableRaw(it);
+  }
+}
+
+function drawInteractableRaw(it) {
+    const isBottomObj = it.yOffset && it.yOffset > 0;
+    const offsetY = it.spriteOffsetY || 0;
+    const drawY = (isBottomObj ? bottomY() : CONFIG.floorY - it.h) + offsetY;
+
+    const img = it.type === 'door' ? IMAGES[it.sprite || 'door'] : (it.sprite ? IMAGES[it.sprite] : null);
+    if (img) {
+      ctx.drawImage(img, Math.round(it.x - it.w/2), drawY, it.w, it.h);
+    } else if (it.type === 'stairs') {
+      drawStairs(it);
+    } else if (it.chest) {
+      drawChest(it, drawY);
+    } else if (it.lamp) {
+      drawLamp(it, drawY);
+    } else {
+      ctx.fillStyle = it.color || '#888';
+      ctx.fillRect(it.x - it.w/2, drawY, it.w, it.h);
+    }
+    if (it.type === 'door' && !img) {
+      ctx.fillStyle = 'rgba(0,0,0,0.3)';
+      ctx.fillRect(it.x - it.w/2 + 6, drawY + 6, it.w - 12, it.h - 6);
+      ctx.fillStyle = '#d8c070';
+      ctx.fillRect(it.x + it.w/2 - 16, drawY + it.h/2, 5, 5);
+    }
+    if (it.id === 'gerador') {
+      ctx.fillStyle = power.on ? '#4cff7a' : '#a22';
+      // LED alinhado ao centro do visor quadrado preto do sprite.
+      ctx.fillRect(it.x + it.w * 0.36 - 3, drawY + it.h * 0.36 - 3, 6, 6);
+    }
+    if (CONFIG.debug) {
+      ctx.strokeStyle = 'cyan';
+      ctx.strokeRect(it.x - CONFIG.interactRange, drawY, CONFIG.interactRange*2, it.h);
+    }
+}
+
+// Opacidade do "piscar" em preto: preto -> volta a luz (sem a sombra) -> preto (energia cai) -> revela o escuro.
+function scareFlashAlpha() {
+  const t = scare.t;
+  if (t < 0.14) return 1;
+  if (t < 0.26) return 0;
+  if (t < 0.44) return 1;
+  return Math.max(0, 1 - (t - 0.44) / 0.12);
+}
+
+// Uma silhueta humana toda em preto, de perfil, olhando para a direita (para o jogador).
+// Coordenadas locais: origem nos pés, 150 unidades de altura; y negativo é para cima.
+function paintGhostBody() {
+  // Folha animada (25 quadros). O desenho local tem ~156 unidades de altura (a mesma das silhuetas) e a frente é +x.
+  // Quando você fizer os sprites de andar, correr e chamar, é aqui que eles entram.
+  const img = IMAGES.fantasma;
+  const gs = 156 / (GHOST.h - GHOST.topPad);
+  ctx.save();
+  ctx.scale(GHOST.faces, 1);       // a imagem original olha para a esquerda: espelha para a frente (+x)
+  const f = Math.floor(performance.now() / 1000 * GHOST.fps) % GHOST.frames;
+  const gx = (f % GHOST.cols) * GHOST.w, gy = Math.floor(f / GHOST.cols) * GHOST.h;
+  ctx.drawImage(img, gx, gy, GHOST.w, GHOST.h,
+                -GHOST.anchorX * gs, -GHOST.h * gs - GHOST.hover, GHOST.w * gs, GHOST.h * gs);
+  ctx.restore();
+}
+
+function paintShadowBody(ph, moving, lean, st) {
+  if (IMAGES.fantasma) { paintGhostBody(); return; }
+  const HIP_Y = -72, SH_Y = -118;
+  const line = (x1, y1, x2, y2, w) => { ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); };
+  ctx.fillStyle = '#000'; ctx.strokeStyle = '#000'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+
+  // Pernas (duas partes cada): coxa e canela, em oposição de fase
+  const legs = [];
+  for (const side of [0, 1]) {
+    const lph = ph + side * Math.PI;
+    const th = moving ? Math.sin(lph) * 0.85 : (side ? 0.11 : -0.09);                 // ângulo da coxa
+    const bend = moving ? 0.25 + 0.75 * Math.max(0, Math.cos(lph)) : 0.04;            // joelho dobra ao levantar
+    const kx = Math.sin(th) * 36,         ky = HIP_Y + Math.cos(th) * 36;
+    const fx = kx + Math.sin(th - bend) * 36, fy = ky + Math.cos(th - bend) * 36;
+    legs.push({ kx, ky, fx, fy });
+  }
+  for (const L of legs) {
+    line(0, HIP_Y, L.kx, L.ky, 10);
+    line(L.kx, L.ky, L.fx, L.fy, 7.5);
+    line(L.fx, L.fy, L.fx + 9, L.fy + 0.5, 5);                                         // pé
+  }
+
+  // Tronco, pescoço, cabeça e braços inclinam juntos para a frente
+  ctx.save();
+  ctx.translate(0, HIP_Y); ctx.rotate(lean); ctx.translate(0, -HIP_Y);
+
+  // braços compridos (a sombra é mais esguia que o jogador)
+  for (const side of [0, 1]) {
+    const aph = ph + side * Math.PI;
+    let a1 = moving ? -Math.sin(aph) * 0.9 : (side ? 0.3 : -0.26) + Math.sin(st * 1.7 + side) * 0.03;   // braços pendurados, afastados do corpo
+    let a2 = moving ? a1 + 1.15 : a1 * 1.5;
+    if (SHADE_POSE.beckon > 0 && side === 0) {            // chamando: braço levantado para frente, a mão acenando
+      const b = SHADE_POSE.beckon;
+      a1 = a1 * (1 - b) + 2.0 * b;
+      a2 = a2 * (1 - b) + (2.0 + 0.9 * Math.sin(st * 8)) * b;
+    }
+    const ex = Math.sin(a1) * 31, ey = SH_Y + Math.cos(a1) * 31;
+    const hx = ex + Math.sin(a2) * 33, hy = ey + Math.cos(a2) * 33;
+    line(0, SH_Y + 2, ex, ey, 7.5);
+    line(ex, ey, hx, hy, 6);
+  }
+
+  // tronco esguio
+  ctx.beginPath();
+  ctx.moveTo(-11, SH_Y + 2);
+  ctx.quadraticCurveTo(0, SH_Y - 9, 12, SH_Y + 2);
+  ctx.quadraticCurveTo(9, SH_Y + 26, 7.5, HIP_Y + 4);
+  ctx.lineTo(-7.5, HIP_Y + 4);
+  ctx.quadraticCurveTo(-9, SH_Y + 26, -11, SH_Y + 2);
+  ctx.closePath(); ctx.fill();
+  ctx.fillRect(-8, HIP_Y - 4, 16, 12);                                                   // quadril
+
+  // pescoço e cabeça (com um pequeno nariz/queixo para mostrar que olha para a direita)
+  ctx.fillRect(-3.5, SH_Y - 16, 7, 18);
+  ctx.save();
+  const gl = SHADE_POSE.glance;                                  // olhando para trás: o "nariz" aponta para o outro lado
+  const nd = gl > 0.5 ? -1 : 1;
+  ctx.translate(3 - gl * 5, -143); ctx.rotate((moving ? 0.18 : 0.05 + Math.sin(st * 1.3) * 0.03) * (1 - gl));
+  ctx.beginPath(); ctx.ellipse(0, 0, 10, 13, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(8 * nd, -3); ctx.lineTo(15 * nd, 2); ctx.lineTo(8 * nd, 6); ctx.closePath(); ctx.fill();
+  ctx.restore();
+
+  ctx.restore();
+}
+
+function drawShadowFigure() {
+  if (scare.phase === 'idle') return;
+  if (scare.sceneId && scare.sceneId !== sceneId) return;
+  if (scare.alpha <= 0.01) return;           // invisível (atravessou a porta ou sumiu)
+  const dirF = (scare.dir ?? 1) < 0 ? -1 : 1;     // 1 = direita, -1 = esquerda. Vira de uma vez, igual ao personagem (sem animação de giro)
+  const sy = scare.y ?? player.y;            // profundidade fixa: ela não acompanha o jogador no eixo Y
+  const t = clamp((sy - CONFIG.walkMinY) / (CONFIG.walkMaxY - CONFIG.walkMinY), 0, 1);
+  const depthK = CONFIG.depthScaleMin + t * (CONFIG.depthScaleMax - CONFIG.depthScaleMin);   // mesma perspectiva do jogador
+  const sc = (CONFIG.spriteHeight * SHADOW.height * depthK) / 150;
+  const tt = scare.phase === 'done' ? performance.now() / 1000 : scare.t;   // depois do susto ela fica parada, só "respirando"
+  const running = scare.phase === 'approach';
+  const k = running ? clamp(scare.t / scare.dur, 0, 1) : 1;
+  const guiding = guide.active && guide.moving;              // andando enquanto guia o jogador
+  const moving = (running && k < 1) || guiding;
+  const ph = scare.run * Math.PI * 2;
+  const lean = moving ? 0.2 * (1 - k * 0.7) : 0.03;
+  const jx = (!running && !guiding && Math.random() < 0.07) ? (Math.random() - 0.5) * 3 : 0;               // tremida rara, como falha de imagem
+  const baseX = Math.round(scare.x + jx), base = Math.round(sy);
+
+  ctx.save();
+  // sombra no chão
+  ctx.globalAlpha = scare.alpha * 0.5; ctx.fillStyle = '#000';
+  ctx.beginPath(); ctx.ellipse(baseX, base, 30 * depthK, 6 * depthK, 0, 0, Math.PI * 2); ctx.fill();
+
+  // rastros da corrida (imagens que ficam para trás)
+  if (running && k < 1) {
+    for (const [off, a] of [[-46, 0.10], [-24, 0.22]]) {
+      ctx.save();
+      ctx.globalAlpha = scare.alpha * a * (1 - k * 0.6);
+      ctx.translate(baseX + off * depthK * dirF, base); ctx.scale(sc * dirF, sc);
+      paintShadowBody(ph - 0.5, true, lean, scare.t);
+      ctx.restore();
+    }
+  }
+
+  // a silhueta, com borda levemente esfumaçada
+  ctx.globalAlpha = scare.alpha;
+  if (!IMAGES.fantasma) { ctx.shadowColor = 'rgba(0,0,0,0.9)'; ctx.shadowBlur = 9; }   // borda esfumaçada só na silhueta antiga; o fantasma fica sem brilho
+  ctx.translate(baseX, base - Math.sin(tt * 2.2) * 0.6 * sc);        // só flutua devagar; sem balanço de passos
+  ctx.scale(sc * dirF, sc);
+  paintShadowBody(ph, moving, lean, tt);
+  ctx.restore();
+}
+
+function drawWorld() {
+  ctx.save();
+  ctx.translate(-Math.round(camera.x), 0);
+
+  drawFloor();
+  drawCeilingChandeliers(); 
+
+  const inFront = [];
+  for (const it of scene.interactables) {
+    const isBottomObj = it.yOffset && it.yOffset > 0;
+    if (isBottomObj && player.y < bottomY() + (it.spriteOffsetY || 0) + it.h) inFront.push(it);
+    else drawInteractable(it);
+  }
+
+  drawPlayer();
+  for (const it of inFront) drawInteractable(it);
+
+  if (CONFIG.debug) {
+    ctx.strokeStyle = 'red'; ctx.lineWidth = 1;
+    for (const c of getColliders()) ctx.strokeRect(c.l, c.t, c.r - c.l, c.b - c.t);
+    ctx.strokeStyle = 'yellow';
+    ctx.strokeRect(player.x - CONFIG.footW/2, player.y - CONFIG.footD, CONFIG.footW, CONFIG.footD);
+  }
+
+  ctx.restore();
+}
+
+const INTERACT_LABEL = { fullDist: 20 };   // até essa distância (px) o texto fica totalmente visível
+function drawInteractLabel() {
+  if (!nearest || dialog.active || fade.dir !== 0) return;
+  const it = nearest;
+  const isBottomObj = it.yOffset && it.yOffset > 0;
+  const offsetY = it.spriteOffsetY || 0;
+  const labelY = (isBottomObj ? bottomY() - 14 : CONFIG.floorY - it.h - 30) + offsetY;
+  const text = '[E] ' + it.label;
+  ctx.save();
+  ctx.translate(-Math.round(camera.x), 0);
+  ctx.font = '14px monospace'; ctx.textAlign = 'center';
+  const lx = it.x + (isBottomObj ? fgShift(it.x) : 0);
+  // mesma animação dos nomes das saídas: o texto aparece aos poucos conforme o jogador se aproxima
+  const a = clamp((CONFIG.interactRange - Math.abs(lx - player.x)) / (CONFIG.interactRange - INTERACT_LABEL.fullDist), 0, 1);
+  if (a <= 0) { ctx.restore(); return; }
+  ctx.globalAlpha = a;
+  ctx.lineJoin = 'round'; ctx.lineWidth = 4;
+  ctx.strokeStyle = 'rgba(0,0,0,0.9)'; ctx.strokeText(text, lx, labelY + 3);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(text, lx, labelY + 3);
+  ctx.restore();
+}
+
+// Camada das setas/nomes das saídas: ficam por cima da escuridão (legíveis), mas ATRÁS do personagem.
+// (Os textos de interação "[E] ..." continuam na frente do personagem, desenhados por drawInteractLabel.)
+// Desenhamos as setas numa camada separada, apagamos nela a silhueta do jogador e só então colamos na tela.
+const LABEL_LAYER = (() => {
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  x.imageSmoothingEnabled = false;
+  return { canvas: c, ctx: x };
+})();
+
+function drawLabelsBehindPlayer() {
+  const main = ctx;
+  ctx = LABEL_LAYER.ctx;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  ctx.translate(0, H); ctx.scale(CONFIG.zoom, CONFIG.zoom); ctx.translate(0, -H);
+  drawEdgeSigns();
+  ctx.save();                                       // recorta o personagem da camada
+  ctx.translate(-Math.round(camera.x), 0);
+  ctx.globalCompositeOperation = 'destination-out';
+  drawPlayer();
+  ctx.restore();
+  ctx.restore();
+  ctx = main;
+  ctx.drawImage(LABEL_LAYER.canvas, 0, 0);
+}
+
+function drawPlayer() {
+  const t = clamp((player.y - CONFIG.walkMinY) / (CONFIG.walkMaxY - CONFIG.walkMinY), 0, 1);
+  const depthK = CONFIG.depthScaleMin + t * (CONFIG.depthScaleMax - CONFIG.depthScaleMin);
+  const scale = (CONFIG.spriteHeight / SPRITE.fh) * depthK;
+  const baseY = Math.round(player.y);
+
+  const useIdle = player.state === 'idle' && IDLE.ready;
+  if (SPRITE.ready || useIdle) {
+    let frame = SPRITE.idleFrame;
+    if (player.state !== 'idle') {
+      const [f0, f1] = SPRITE.walkFrames, n = f1 - f0 + 1;
+      frame = f0 + Math.floor((player.anim % 1) * n);
+    }
+    const sx = (frame % SPRITE.cols) * SPRITE.fw;
+    const sy = Math.floor(frame / SPRITE.cols) * SPRITE.fh;
+
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath(); ctx.ellipse(player.x, baseY, 30 * depthK, 6 * depthK, 0, 0, Math.PI*2); ctx.fill();
+
+    ctx.save();
+    const bob = player.state === 'idle' ? 0 : Math.abs(Math.sin(player.anim * Math.PI * 2)) * CONFIG.stepBob;
+    ctx.translate(Math.round(player.x), Math.round(baseY - bob));
+    ctx.scale(player.facing, 1);
+    if (useIdle) {
+      const f = Math.floor(performance.now() / 1000 * IDLE.fps) % IDLE.frames;
+      const ix = (f % IDLE.cols) * IDLE.fw, iy = Math.floor(f / IDLE.cols) * IDLE.fh;
+      const isc = (CONFIG.spriteHeight / IDLE.fh) * depthK;
+      ctx.drawImage(IDLE.img, ix, iy, IDLE.fw, IDLE.fh,
+                    -IDLE.anchorX * isc, -IDLE.fh * isc,
+                    IDLE.fw * isc, IDLE.fh * isc);
+    } else {
+      ctx.drawImage(SPRITE.img, sx, sy, SPRITE.fw, SPRITE.fh,
+                    -SPRITE.anchorX * scale, -SPRITE.fh * scale,
+                    SPRITE.fw * scale, SPRITE.fh * scale);
+    }
+    ctx.restore();
+  } else {
+    ctx.fillStyle = '#e0e0e0';
+    ctx.fillRect(Math.round(player.x - player.w/2), baseY - player.h, player.w, player.h);
+  }
+
+  if (CONFIG.debug) {
+    ctx.strokeStyle = 'lime';
+    ctx.strokeRect(player.x - player.w/2, baseY - player.h, player.w, player.h);
+  }
+}
+
+function lightingFactor() {
+  if (cheatTestLights) return 0; 
+  if (!power.on) return 1;
+  if (power.flicker <= 0) return 0;
+  const prog = 1 - power.flicker / POWER_FLICKER;
+  if (prog > 0.85) return 0;
+  const n = Math.floor(power.flicker * 14);
+  const lit = ((n * 7 + 3) % 5) / 5 < prog;
+  return lit ? 0 : 1;
+}
+
+// Quarto dos pais: ignora a energia da casa. Tudo fica quase no escuro e a única
+// luz vem dos abajures ligados (E para ligar/desligar).
+let LAMP_LIGHT_CV = null;
+function drawLampRoomLighting() {
+  const cw = canvas.width, ch = canvas.height;
+  if (!LAMP_LIGHT_CV) LAMP_LIGHT_CV = document.createElement('canvas');
+  if (LAMP_LIGHT_CV.width !== cw || LAMP_LIGHT_CV.height !== ch) { LAMP_LIGHT_CV.width = cw; LAMP_LIGHT_CV.height = ch; }
+  const lc = LAMP_LIGHT_CV.getContext('2d');
+  lc.setTransform(1, 0, 0, 1, 0, 0);
+  lc.clearRect(0, 0, cw, ch);
+  lc.setTransform(ctx.getTransform());               // mesma câmera/zoom do jogo
+  lc.globalCompositeOperation = 'source-over';
+  lc.fillStyle = 'rgba(3, 4, 9, 0.95)';
+  lc.fillRect(-20, -20, viewW() + 40, H + 40);
+
+  const t = performance.now() / 1000;
+  const lamps = power.on ? scene.interactables.filter(it => it.lamp && isLampOn(it)) : [];
+  const glows = [];
+  lc.globalCompositeOperation = 'destination-out';   // fura a escuridão onde há luz
+  lamps.forEach((it, i) => {
+    const x = it.x - Math.round(camera.x);
+    const y = CONFIG.floorY - it.h * 0.7 + (it.spriteOffsetY || 0);
+    const r = 270 * (1 + Math.sin(t * 7 + i * 2.3) * 0.012 + Math.sin(t * 2.1 + i) * 0.01);
+    const g = lc.createRadialGradient(x, y, 12, x, y, r);
+    g.addColorStop(0,    'rgba(0,0,0,1)');
+    g.addColorStop(0.35, 'rgba(0,0,0,0.85)');
+    g.addColorStop(0.7,  'rgba(0,0,0,0.38)');
+    g.addColorStop(1,    'rgba(0,0,0,0)');
+    lc.fillStyle = g;
+    lc.fillRect(x - r, y - r, r * 2, r * 2);
+    glows.push({ x, y, r });
+  });
+
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(LAMP_LIGHT_CV, 0, 0);
+  ctx.restore();
+
+  // tom quente da luz dos abajures
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const gl of glows) {
+    const g = ctx.createRadialGradient(gl.x, gl.y, 8, gl.x, gl.y, gl.r * 0.8);
+    g.addColorStop(0, 'rgba(255, 190, 90, 0.22)');
+    g.addColorStop(1, 'rgba(255, 150, 60, 0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(gl.x - gl.r, gl.y - gl.r, gl.r * 2, gl.r * 2);
+  }
+  ctx.restore();
+}
+
+function drawLighting() {
+  // O quarto dos pais usa a mesma iluminação geral dos demais cenários.
+  // Assim, o personagem continua visível mesmo depois que a energia acaba.
+  const dark = CONFIG.darkness * lightingFactor();
+  if (!CONFIG.powerOutage || dark <= 0) return;
+
+  const px = player.x - Math.round(camera.x);
+  const py = player.y - (CONFIG.spriteHeight * 0.55);
+
+  const grad = ctx.createRadialGradient(px, py, 25, px, py, CONFIG.visionRadius);
+  grad.addColorStop(0, `rgba(6, 8, 16, ${dark * 0.45})`);
+  grad.addColorStop(0.65, `rgba(5, 7, 15, ${dark * 0.85})`);
+  grad.addColorStop(1, `rgba(3, 4, 10, ${dark})`);
+
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, viewW() + 2, H);
+}
+
+function wrapText(text, maxW) {
+  ctx.font = '20px monospace';
+  const out = []; let cur = '';
+  for (const word of text.split(' ')) {
+    const test = cur ? cur + ' ' + word : word;
+    if (cur && ctx.measureText(test).width > maxW) { out.push(cur); cur = word; }
+    else cur = test;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function drawIntro() {
+  if (!intro.active) return;
+  const a = intro.alpha;
+  ctx.fillStyle = `rgba(0,0,0,${a})`; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  const a1 = clamp(intro.t / 1, 0, 1) * a;
+  const a2 = clamp((intro.t - 0.8) / 1, 0, 1) * a;
+  ctx.font = '18px monospace'; ctx.fillStyle = `rgba(255,220,120,${a1})`;
+  ctx.fillText('OBJETIVO', W/2, H/2 - 30);
+  ctx.font = '44px monospace'; ctx.fillStyle = `rgba(255,255,255,${a2})`;
+  ctx.fillText('Encontre o gerador.', W/2, H/2 + 20);
+  if (!intro.leaving && intro.t > 2.5) {
+    const pulse = 0.35 + 0.35 * Math.sin(intro.t * 3);
+    ctx.font = '14px monospace'; ctx.fillStyle = `rgba(255,255,255,${pulse})`;
+    ctx.fillText('pressione qualquer tecla para começar', W/2, H/2 + 80);
+  }
+  ctx.textAlign = 'left';
+}
+
+function drawUI() {
+  ctx.fillStyle = 'rgba(255,255,255,0.7)'; ctx.font = '14px monospace'; ctx.textAlign = 'left';
+  ctx.fillText(scene.name, 16, 24);
+  ctx.textAlign = 'right'; ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  let hudY = 24;
+  let goal = null;
+  if (!quest.partsActive) {
+    goal = 'Objetivo: Encontre o gerador';
+  } else if (!power.on) {
+    const total = Object.keys(parts).length;
+    const got = Object.values(parts).filter(Boolean).length;
+    goal = got < total ? `Objetivo: encontrar as peças do gerador (${got}/${total})`
+                       : 'Objetivo: consertar o gerador no porão';
+  } else if (quest.exploreActive) {
+    goal = 'Objetivo: Explore a casa';
+  }
+  if (goal) ctx.fillText(goal, W - 16, hudY);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.fillText('WASD ou setas: andar | Shift: correr | E: interagir | I: inventário | Esc: menu | F1: debug', 16, H - 12);
+
+  if (CONFIG.debug) {
+    ctx.fillStyle = '#f66';
+    ASSET_ERRORS.forEach((f, i) => ctx.fillText('NÃO ENCONTRADO: ' + f, 16, 64 + i * 18));
+    ctx.fillStyle = '#0f0';
+    ctx.fillText(`x:${player.x.toFixed(0)} vx:${player.vx.toFixed(0)} y:${player.y.toFixed(0)} cam:${camera.x.toFixed(0)} ${player.state}`, 16, 44);
+  }
+
+  if (toast.t > 0) {
+    const a = Math.max(0, Math.min(1, toast.t, (toast.dur - toast.t) / 0.25));
+    const big = toast.pos === 'center';
+    if (toast.dim) {                                   // escurece a tela, mas ainda dá para ver o jogo
+      ctx.fillStyle = `rgba(0,0,0,${0.5 * a})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+    ctx.font = big ? '26px monospace' : '16px monospace'; ctx.textAlign = 'center';
+    const cy = big ? H / 2 : 74;
+    const ty = cy + (big ? 9 : 5) - (toast.sub ? 14 : 0);
+    ctx.lineJoin = 'round'; ctx.lineWidth = big ? 6 : 4;
+    ctx.strokeStyle = `rgba(0,0,0,${0.85 * a})`; ctx.strokeText(toast.text, W/2, ty);
+    ctx.fillStyle = `rgba(255,220,120,${a})`; ctx.fillText(toast.text, W/2, ty);
+    if (toast.sub) {                                   // subtítulo logo abaixo
+      ctx.font = '17px monospace'; ctx.lineWidth = 4;
+      ctx.strokeStyle = `rgba(0,0,0,${0.85 * a})`; ctx.strokeText(toast.sub, W/2, ty + 32);
+      ctx.fillStyle = `rgba(235,235,235,${a})`; ctx.fillText(toast.sub, W/2, ty + 32);
+    }
+    ctx.textAlign = 'left';
+  }
+
+  if (dialog.active) {
+    const bx = 80, by = H - 150, bw = W - 160, bh = 110;
+    ctx.fillStyle = 'rgba(10,10,20,0.95)'; ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(bx, by, bw, bh);
+    ctx.fillStyle = '#fff'; ctx.font = '20px monospace'; ctx.textAlign = 'left';
+    ctx.fillStyle = (dialog.colors && dialog.colors[dialog.index]) || '#fff';
+    const wrapped = wrapText(dialog.lines[dialog.index], bw - 48);
+    let remaining = Math.floor(dialog.shown);
+    wrapped.forEach((ln, i) => {
+      ctx.fillText(ln.slice(0, Math.max(0, remaining)), bx + 24, by + 40 + i * 26);
+      remaining -= ln.length + 1;
+    });
+    if (dialog.shown >= dialog.lines[dialog.index].length) {
+      ctx.fillStyle = '#fff';
+      ctx.font = '14px monospace'; ctx.fillText('[E] continuar', bx + bw - 130, by + bh - 14);
+    }
+  }
+
+  if (fade.alpha > 0) {
+    ctx.fillStyle = `rgba(0,0,0,${fade.alpha})`; ctx.fillRect(0, 0, W, H);
+  }
+
+  drawIntro();
+}
+
+const GAME_TITLE = 'LAR DOCE LAR';     
+const GAME_SUBTITLE = 'protótipo';        
+const CREDITS = [                         
+  ['Criação e programação', 'Seu nome aqui'],
+  ['Arte', 'Seu nome aqui'],
+  ['Música e sons', 'Seu nome aqui']
+];
+
+const APP = { state: CONFIG.showMenu ? 'boot' : 'game', t: 0, sel: 0, opt: 0, progress: 0, fade: 0, out: 0, starting: false, leaving: false, leave: 0, tr: null };
+
+function saveSettings() {
+  try { localStorage.setItem('jogo_casa_cfg', JSON.stringify({ music: MUSIC.volume, sfx: CONFIG.sfxVolume })); } catch (e) {}
+}
+(function loadSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem('jogo_casa_cfg') || 'null');
+    if (s && typeof s.music === 'number') MUSIC.volume = clamp(s.music, 0, 1);
+    if (s && typeof s.sfx === 'number') CONFIG.sfxVolume = clamp(s.sfx, 0, 1);
+  } catch (e) {}
+})();
+
+function toggleFullscreen() {
+  if (document.fullscreenElement) { document.exitFullscreen && document.exitFullscreen(); return; }
+  const p = document.documentElement.requestFullscreen && document.documentElement.requestFullscreen();
+  if (p && p.catch) p.catch(() => {});
+}
+
+// "Carregar Jogo" só aparece quando existe um jogo salvo (e fica sempre no topo, já selecionado).
+function getMenuItems() {
+  const items = [];
+  if (getSave()) items.push({ label: 'Carregar Jogo', isLoad: true, run: () => { APP.loadSave = true; APP.starting = true; APP.out = 0; } });
+  items.push({ label: 'Novo Jogo', run: () => { APP.loadSave = false; APP.starting = true; APP.out = 0; } });
+  items.push({ label: 'Opções',    run: () => goScreen('options') });
+  items.push({ label: 'Créditos',  run: () => goScreen('credits') });
+  return items;
+}
+
+const MENU_TRANSITION_TIME = 0.55;   
+function goScreen(to) {
+  if (APP.tr) return;
+  APP.tr = { to, t: 0, dur: MENU_TRANSITION_TIME, swapped: false };
+  HITS = []; mouse.drag = null;
+  canvas.style.cursor = 'default';
+}
+function applyTransition() {
+  const tr = APP.tr;
+  if (!tr) return;
+  const p = clamp(tr.t / tr.dur, 0, 1);
+  const k = p < 0.5 ? p * 2 : 2 - p * 2;          
+  const e = k * k * (3 - 2 * k);
+  ctx.globalAlpha = 1 - e;
+}
+const OPTION_ROWS = ['music', 'sfx', 'full', 'back'];
+
+const mouse = { x: -1, y: -1, moved: false, clicked: false, down: false, back: false, wheel: 0, drag: null };
+let HITS = [];
+function addHit(x, y, w, h, handlers) { HITS.push({ x, y, w, h, ...handlers }); }
+
+function mouseToGame(e) {                       
+  const r = canvas.getBoundingClientRect();
+  const sc = Math.min(r.width / W, r.height / H);   
+  mouse.x = (e.clientX - (r.left + (r.width  - W * sc) / 2)) / sc;
+  mouse.y = (e.clientY - (r.top  + (r.height - H * sc) / 2)) / sc;
+}
+canvas.addEventListener('mousemove', e => { mouseToGame(e); mouse.moved = true; });
+canvas.addEventListener('mousedown', e => {
+  mouseToGame(e);
+  if (e.button === 0) { mouse.clicked = true; mouse.down = true; }
+  else if (e.button === 2 && inMenus()) mouse.back = true;
+});
+addEventListener('mouseup', () => { mouse.down = false; mouse.drag = null; });
+canvas.addEventListener('mouseleave', () => { mouse.x = mouse.y = -1; });
+canvas.addEventListener('contextmenu', e => { if (inMenus()) e.preventDefault(); });
+canvas.addEventListener('wheel', e => {
+  if (inMenus()) { mouse.wheel += Math.sign(e.deltaY); e.preventDefault(); }
+}, { passive: false });
+
+function setOptionVolume(key, v) {
+  v = clamp(Math.round(v * 10) / 10, 0, 1);
+  if (key === 'music') MUSIC.volume = v; else CONFIG.sfxVolume = v;
+  saveSettings();
+}
+function optionVolume(key) { return key === 'music' ? MUSIC.volume : CONFIG.sfxVolume; }
+
+function handleMouse() {
+  let over = null;
+  for (let i = HITS.length - 1; i >= 0; i--) {          
+    const h = HITS[i];
+    if (mouse.x >= h.x && mouse.x <= h.x + h.w && mouse.y >= h.y && mouse.y <= h.y + h.h) { over = h; break; }
+  }
+  canvas.style.cursor = over ? 'pointer' : 'default';
+  if (over && mouse.moved && over.hover) over.hover();
+  if (mouse.clicked && over) {
+    playSound('click_menu');
+    if (over.hover) over.hover();
+    if (over.drag) mouse.drag = over;
+    if (over.click) over.click(mouse.x, mouse.y);
+  }
+  if (mouse.down && mouse.drag && mouse.drag.drag) mouse.drag.drag(mouse.x);
+  if (mouse.wheel && over && over.wheel) over.wheel(-mouse.wheel);   
+}
+
+function beginLoading() {
+  APP.state = 'loading'; APP.t = 0; APP.tr = null;
+  HITS = []; mouse.drag = null;
+  canvas.style.cursor = 'default';
+  for (const k in pressed) delete pressed[k];
+}
+
+function startGame() {
+  fadeOutMenuTheme();      
+  APP.state = 'game';
+  canvas.style.cursor = 'default';
+  for (const k in pressed) delete pressed[k];
+  const loading = !!APP.loadSave; APP.loadSave = false;
+  if (loading) { const d = getSave(); if (d) applySave(d); }
+  camera.x = clamp(player.x - viewW() / 2, 0, scene.width - viewW());
+  if (!CONFIG.showIntro) { fade.alpha = 1; fade.dir = -1; playIntroAudio(); startMusic(); }
+  if (loading) showToast('Jogo carregado', 3, 'center');
+}
+
+function optionsBack() {                 
+  if (pause.open) pause.view = 'main'; else goScreen('menu');
+}
+function updateOptionsInput(upP, downP, dx, confirm, back, onBack) {
+  const row = OPTION_ROWS[APP.opt];
+  if (upP)   APP.opt = (APP.opt + OPTION_ROWS.length - 1) % OPTION_ROWS.length;
+  if (downP) APP.opt = (APP.opt + 1) % OPTION_ROWS.length;
+  if (dx && row === 'music') { MUSIC.volume = clamp(Math.round((MUSIC.volume + dx * 0.1) * 10) / 10, 0, 1); saveSettings(); }
+  if (dx && row === 'sfx')   { CONFIG.sfxVolume = clamp(Math.round((CONFIG.sfxVolume + dx * 0.1) * 10) / 10, 0, 1); saveSettings(); }
+  if (confirm && (row === 'full' || row === 'back')) playSound('click_menu');
+  if (confirm && row === 'full') toggleFullscreen();
+  if ((confirm && row === 'back') || back) onBack();
+}
+
+function updateScreens(dt) {
+  APP.t += dt;
+  const any = Object.keys(pressed).length > 0 || mouse.clicked;
+  const stateAtStart = APP.state;
+  const confirm = pressed.Enter || pressed.Space || pressed.KeyE;
+  const back = pressed.Escape || pressed.Backspace || mouse.back;
+  const upP = pressed.ArrowUp || pressed.KeyW, downP = pressed.ArrowDown || pressed.KeyS;
+  const dx = ((pressed.ArrowRight || pressed.KeyD) ? 1 : 0) - ((pressed.ArrowLeft || pressed.KeyA) ? 1 : 0);
+  if (APP.fade > 0) APP.fade = Math.max(0, APP.fade - dt * 1.2);
+  if (APP.state !== 'boot' || APP.leaving) startMenuTheme();   
+
+  if (APP.tr) {                                   
+    APP.tr.t += dt;
+    if (!APP.tr.swapped && APP.tr.t >= APP.tr.dur / 2) {
+      APP.tr.swapped = true;
+      APP.state = APP.tr.to;
+      if (APP.tr.to === 'options') APP.opt = 0;
+      HITS = []; mouse.drag = null;
+    }
+    if (APP.tr.t >= APP.tr.dur) APP.tr = null;
+    mouse.clicked = false; mouse.moved = false; mouse.back = false; mouse.wheel = 0;
+    for (const k in pressed) delete pressed[k];
+    return;
+  }
+
+  if (APP.state === 'boot') {
+    const target = LOAD.total ? LOAD.done / LOAD.total : 1;
+    const byTime = clamp(APP.t / CONFIG.loadingTime, 0, 1);          
+    const goal = Math.min(target, byTime);                           
+    APP.progress += (goal - APP.progress) * Math.min(1, dt * 8);
+    const ready = (LOAD.done >= LOAD.total && APP.t >= CONFIG.loadingTime) || APP.t > CONFIG.loadingTime + 8;
+    APP.ready = ready;
+    if (ready) APP.progress = 1;
+    if (ready && any && !APP.leaving) { APP.leaving = true; APP.leave = 0; }
+    if (APP.leaving) {                                                
+      APP.leave += dt / BOOT_LEAVE_TIME;
+      if (APP.leave >= 1) { APP.leaving = false; APP.state = 'menu'; APP.t = 0; APP.fade = 1; }
+    }
+
+  } else if (APP.state === 'menu') {
+    if (APP.starting) {
+      APP.out += dt * 1.4;
+      if (APP.out >= 1) { APP.out = 1; beginLoading(); }
+    } else {
+      const mi = getMenuItems();
+      APP.sel = Math.min(APP.sel, mi.length - 1);
+      if (upP)   APP.sel = (APP.sel + mi.length - 1) % mi.length;
+      if (downP) APP.sel = (APP.sel + 1) % mi.length;
+      if (confirm) { playSound('click_menu'); mi[APP.sel].run(); }
+    }
+
+  } else if (APP.state === 'options') {
+    updateOptionsInput(upP, downP, dx, confirm, back, optionsBack);
+
+  } else if (APP.state === 'credits') {
+    if (confirm) playSound('click_menu');
+    if (confirm || back) goScreen('menu');
+
+  } else if (APP.state === 'loading') {            
+    if (APP.t >= CONFIG.newGameLoadingTime) startGame();
+  }
+  if (APP.state !== 'boot' && APP.state !== 'loading' && !APP.starting && !APP.tr && APP.state === stateAtStart) handleMouse();
+  mouse.clicked = false; mouse.moved = false; mouse.back = false; mouse.wheel = 0;
+  for (const k in pressed) delete pressed[k];
+}
+
+function menuText(txt, x, y, font, color, align = 'center') {
+  ctx.font = font; ctx.textAlign = align;
+  ctx.fillStyle = 'rgba(0,0,0,0.8)'; ctx.fillText(txt, x + 2, y + 2);
+  ctx.fillStyle = color; ctx.fillText(txt, x, y);
+}
+
+function drawMenuBackdrop() {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawTitle(y) {
+  const t = APP.t;
+  let flick = 0.9 + 0.1 * Math.sin(t * 9) * Math.sin(t * 2.3);
+  if ((t % 8) > 7.8) flick *= 0.25;                 
+  const baseA = ctx.globalAlpha;                    
+  ctx.globalAlpha = baseA * clamp(flick, 0, 1);
+  menuText(GAME_TITLE, W / 2, y, 'bold 58px monospace', '#d9d0b4');
+  ctx.globalAlpha = baseA;
+  if (GAME_SUBTITLE) menuText(GAME_SUBTITLE, W / 2, y + 30, '14px monospace', 'rgba(255,255,255,0.45)');
+}
+
+const BOOT_LEAVE_TIME = 0.6;      
+
+function drawBoot() {
+  const lv = APP.leaving ? APP.leave : 0;                          
+  const a = Math.min(1, APP.t / 0.8);                              
+  const txtA = a * (1 - clamp(lv * 1.8, 0, 1));                    
+
+  if (!APP.ready) {                                                
+    ctx.textAlign = 'left'; ctx.font = 'bold 18px monospace';
+    const label = 'Carregando' + '.'.repeat(1 + Math.floor(APP.t * 2.5) % 3);
+    const tx = W - 40 - ctx.measureText('Carregando...').width, ty = H - 34;
+    ctx.fillStyle = `rgba(0,0,0,${0.8 * txtA})`; ctx.fillText(label, tx + 2, ty + 2);
+    ctx.fillStyle = `rgba(217,208,180,${txtA})`; ctx.fillText(label, tx, ty);
+  } else {
+    const pulse = 0.35 + 0.35 * Math.sin(APP.t * 3);
+    ctx.textAlign = 'center'; ctx.font = '14px monospace'; ctx.fillStyle = `rgba(255,255,255,${pulse * txtA})`;
+    ctx.fillText('pressione qualquer tecla ou clique', W / 2, H / 2);
+  }
+  if (ASSET_ERRORS.length) {                       
+    ctx.textAlign = 'center'; ctx.font = '12px monospace'; ctx.fillStyle = '#f66';
+    ctx.fillText(ASSET_ERRORS.length + ' arquivo(s) não encontrado(s):', W / 2, H - 20 - Math.min(ASSET_ERRORS.length, 6) * 16);
+    ASSET_ERRORS.slice(0, 6).forEach((f, i) => ctx.fillText(f, W / 2, H - 20 - (Math.min(ASSET_ERRORS.length, 6) - 1 - i) * 16));
+  }
+  ctx.textAlign = 'left';
+}
+
+function drawLoading() {
+  const T = CONFIG.newGameLoadingTime;
+  const a = Math.min(1, APP.t / 0.6) * (1 - clamp((APP.t - (T - 0.5)) / 0.5, 0, 1));   
+  ctx.textAlign = 'left'; ctx.font = 'bold 18px monospace';
+  const label = 'Carregando' + '.'.repeat(1 + Math.floor(APP.t * 2.5) % 3);
+  const tx = W - 40 - ctx.measureText('Carregando...').width, ty = H - 34;
+  ctx.fillStyle = `rgba(0,0,0,${0.8 * a})`; ctx.fillText(label, tx + 2, ty + 2);
+  ctx.fillStyle = `rgba(217,208,180,${a})`; ctx.fillText(label, tx, ty);
+  ctx.textAlign = 'left';
+}
+
+function drawMainMenu() {
+  drawTitle(180);
+  const mi = getMenuItems();
+  APP.sel = Math.min(APP.sel, mi.length - 1);
+  mi.forEach((it, i) => {
+    const sel = i === APP.sel, y = 300 + i * 44;
+    menuText(sel ? '> ' + it.label + ' <' : it.label, W / 2, y, '24px monospace', sel ? '#ffdc78' : '#8a8a95');
+    addHit(W / 2 - 150, y - 28, 300, 40, { hover: () => { APP.sel = i; }, click: () => { APP.sel = i; it.run(); } });
+  });
+  const cur = mi[APP.sel];
+  if (cur && cur.isLoad) {                           // mostra onde/quando foi o último save
+    const d = getSave();
+    if (d) menuText('Último save: ' + SCENES[d.sceneId].name + '  -  ' + saveDateText(d.time), W / 2, H - 52, '13px monospace', 'rgba(255,255,255,0.55)');
+  }
+  menuText('Mouse ou W/S: escolher  |  Clique ou Enter: confirmar  |  M: som', W / 2, H - 22, '12px monospace', 'rgba(255,255,255,0.35)');
+}
+
+function drawVolumeBar(x, y, value, sel) {
+  for (let i = 0; i < 10; i++) {
+    ctx.fillStyle = i < Math.round(value * 10) ? (sel ? '#ffdc78' : '#8a8a95') : 'rgba(255,255,255,0.15)';
+    ctx.fillRect(x + i * 16, y - 14, 12, 16);
+  }
+}
+
+function drawOptions() {
+  menuText(pause.open ? 'CONFIGURAÇÕES' : 'OPÇÕES', W / 2, 130, 'bold 36px monospace', '#d9d0b4');
+  const labels = { music: 'Volume da trilha', sfx: 'Volume dos efeitos', full: 'Tela cheia', back: 'Voltar' };
+  OPTION_ROWS.forEach((key, i) => {
+    const sel = i === APP.opt, y = 230 + i * 54, col = sel ? '#ffdc78' : '#8a8a95';
+    menuText((sel ? '> ' : '  ') + labels[key], W / 2 - 250, y, '22px monospace', col, 'left');
+    const isVol = key === 'music' || key === 'sfx';
+    addHit(W / 2 - 260, y - 28, 520, 40, {                       
+      hover: () => { APP.opt = i; },
+      click: () => { APP.opt = i; if (key === 'full') toggleFullscreen(); if (key === 'back') optionsBack(); },
+      wheel: isVol ? d => setOptionVolume(key, optionVolume(key) + d * 0.1) : null
+    });
+    if (isVol) {
+      const bx = W / 2 + 40;
+      const fromX = mx => clamp(Math.ceil((mx - bx) / 16), 0, 10) / 10;
+      addHit(bx - 6, y - 24, 168, 32, {                          
+        hover: () => { APP.opt = i; },
+        click: mx => { const v = fromX(mx); setOptionVolume(key, (v === 0.1 && optionVolume(key) === 0.1) ? 0 : v); },
+        drag: mx => setOptionVolume(key, fromX(mx)),
+        wheel: d => setOptionVolume(key, optionVolume(key) + d * 0.1)
+      });
+    }
+    if (key === 'music' || key === 'sfx') {
+      const v = key === 'music' ? MUSIC.volume : CONFIG.sfxVolume;
+      drawVolumeBar(W / 2 + 40, y, v, sel);
+      menuText(Math.round(v * 100) + '%', W / 2 + 250, y, '18px monospace', col, 'right');
+    } else if (key === 'full') {
+      menuText(document.fullscreenElement ? 'ligada' : 'desligada', W / 2 + 250, y, '18px monospace', col, 'right');
+    }
+  });
+  menuText('Clique ou arraste a barra, roda do mouse ou esquerda/direita: ajustar  |  Esc ou botão direito: voltar', W / 2, H - 22, '12px monospace', 'rgba(255,255,255,0.35)');
+}
+
+function drawCredits() {
+  menuText('CRÉDITOS', W / 2, 130, 'bold 36px monospace', '#d9d0b4');
+  CREDITS.forEach(([role, name], i) => {
+    menuText(role, W / 2, 220 + i * 70, '14px monospace', 'rgba(255,255,255,0.45)');
+    menuText(name, W / 2, 248 + i * 70, '24px monospace', '#d9d0b4');
+  });
+  menuText('> Voltar <', W / 2, H - 70, '22px monospace', '#ffdc78');
+  addHit(W / 2 - 110, H - 98, 220, 40, { click: () => goScreen('menu') });
+  menuText('Esc, Enter ou botão direito: voltar', W / 2, H - 22, '12px monospace', 'rgba(255,255,255,0.35)');
+}
+
+function drawScreens() {
+  HITS = [];
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  if (APP.state === 'boot') {
+    drawBoot();
+  } else if (APP.state === 'loading') {
+    drawLoading();
+  } else {
+    ctx.save();
+    applyTransition();
+    drawMenuBackdrop();
+    if (APP.state === 'menu') drawMainMenu();
+    else if (APP.state === 'options') drawOptions();
+    else if (APP.state === 'credits') drawCredits();
+    ctx.restore();
+    const ov = Math.max(APP.fade, APP.out);
+    if (ov > 0) { ctx.fillStyle = `rgba(0,0,0,${ov})`; ctx.fillRect(0, 0, W, H); }
+  }
+  ctx.textAlign = 'left';
+}
+
+const pause = { open:false, view:'main', sel:0, conf:1, msg:'', msgT:0 };   
+const inMenus = () => APP.state !== 'game' || pause.open;
+
+const PAUSE_ITEMS = [
+  { label: 'Retomar',                  run: () => closePause() },
+  { label: 'Salvar jogo',              run: () => doManualSave() },
+  { label: 'Configurações',            run: () => { pause.view = 'options'; APP.opt = 0; } },
+  { label: 'Voltar ao menu principal', run: () => { pause.view = 'confirm'; pause.conf = 1; } }
+];
+
+/* ============================ INVENTÁRIO ============================
+   Abre com I ou Tab. Abas: Itens, Notas, Ferramentas, Outros.
+   - Itens: chaves, peças do gerador (somem quando o gerador é consertado) e a caixinha de música quebrada com as peças achadas.
+   - Notas: use addNote(id, título, texto) quando o jogador achar uma nota.
+   - Ferramentas: pé de cabra (achado nas caixas do porão, abre a porta do Quarto dos pais).
+   - Outros: ainda vazio; use addOther(...) no futuro. */
+const inventory = { tab: 0, sel: 0, notes: [], tools: [], others: [] };
+const INV_TABS = [
+  { id: 'itens',       label: 'Itens',       empty: 'Nenhum item por enquanto.' },
+  { id: 'notas',       label: 'Notas',       empty: 'Nenhuma nota por enquanto.' },
+  { id: 'ferramentas', label: 'Ferramentas', empty: 'Nenhuma ferramenta por enquanto.' },
+  { id: 'outros',      label: 'Outros',      empty: 'Nada por aqui ainda.' }
+];
+
+function addInvEntry(list, id, name, desc) {
+  if (list.some(e => e.id === id)) return false;
+  list.push({ id, name, desc });
+  return true;
+}
+const addNote  = (id, title, text) => addInvEntry(inventory.notes,  id, title, text);
+const addTool  = (id, name, desc)  => addInvEntry(inventory.tools,  id, name,  desc);
+const addOther = (id, name, desc)  => addInvEntry(inventory.others, id, name,  desc);
+
+function inventoryEntries(tabId) {
+  if (tabId === 'itens') {
+    const out = [];
+    if (hasBasementKey) out.push({ name: 'Chave do porão', desc: 'Uma chave velha e pesada. Abre a porta do porão.' });
+    if (chestKey.found) out.push({ name: 'Chave do baú', desc: 'Uma pequena chave antiga. Parece combinar com a fechadura do baú da mamãe.' });
+    if (musicBox.taken) {
+      const n = musicPiecesCount(), total = Object.keys(MUSIC_PIECES).length;
+      out.push({ name: 'Caixinha de música (quebrada)', desc: 'A caixinha de música da mamãe. A tampa está solta e faltam peças do mecanismo. Peças encontradas: ' + n + '/' + total + '.' });
+      for (const k of Object.keys(MUSIC_PIECES)) {
+        if (musicBox.pieces[k]) out.push({ name: MUSIC_PIECES[k].name, desc: MUSIC_PIECES[k].desc });
+      }
+    }
+    if (!power.on) {            // depois de consertar o gerador as peças já foram usadas
+      for (const k of Object.keys(GEN_PARTS)) {
+        if (parts[k]) out.push({ name: GEN_PARTS[k].name, desc: 'Peça para consertar o gerador do porão.' });
+      }
+    }
+    return out;
+  }
+  if (tabId === 'notas')       return inventory.notes;
+  if (tabId === 'ferramentas') return inventory.tools;
+  return inventory.others;
+}
+
+function openInventory() {
+  openPause();
+  pause.view = 'inventory';
+  inventory.sel = 0;
+}
+
+function setInvTab(i) {
+  inventory.tab = (i + INV_TABS.length) % INV_TABS.length;
+  inventory.sel = 0;
+}
+
+function updateInventoryInput(upP, downP, dx, back, confirm) {
+  if (dx) { setInvTab(inventory.tab + dx); playSound('click_menu'); }
+  const list = inventoryEntries(INV_TABS[inventory.tab].id);
+  if (list.length) {
+    if (upP)   inventory.sel = (inventory.sel + list.length - 1) % list.length;
+    if (downP) inventory.sel = (inventory.sel + 1) % list.length;
+    inventory.sel = Math.min(inventory.sel, list.length - 1);
+  }
+  if (confirm && INV_TABS[inventory.tab].id === 'notas' && list.length) { openLetter(list[inventory.sel]); return; }
+  if (back || pressed.KeyI || pressed.Tab) closePause();
+}
+
+function invWrap(text, maxW, font) {
+  ctx.font = font;
+  const out = []; let cur = '';
+  for (const word of String(text).split(' ')) {
+    const test = cur ? cur + ' ' + word : word;
+    if (cur && ctx.measureText(test).width > maxW) { out.push(cur); cur = word; }
+    else cur = test;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+/* ============================ CARTA (notas do inventário) ============================
+   Na aba Notas o texto não aparece direto: o jogador escolhe "Abrir carta" e a carta surge na tela,
+   um papel velho com o texto rabiscado às pressas no meio. O papel é desenhado uma vez (canvas à parte)
+   com sorteio fixo pelo texto, então a letra não treme nem muda a cada abertura. */
+const LETTER = { canvas:null, start:0, name:'' };
+const LETTER_FONT = '"Segoe Script","Bradley Hand","Lucida Handwriting","Comic Sans MS","Brush Script MT",cursive';
+
+function buildLetterCanvas(rawText) {
+  const text = String(rawText).replace(/[“”"]/g, '').trim();
+  const LW = 640, LH = 460, M = 26;
+  const c = document.createElement('canvas'); c.width = LW; c.height = LH;
+  const g = c.getContext('2d');
+  let seed = 2166136261;
+  for (const ch of text) seed = Math.imul(seed ^ ch.charCodeAt(0), 16777619) >>> 0;
+  const rnd = () => { seed = (seed + 0x6D2B79F5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+
+  // contorno do papel, com bordas irregulares (rasgadas)
+  const pts = [];
+  const x0 = M, y0 = M, x1 = LW - M, y1 = LH - M, step = 13;
+  const jit = () => (rnd() - 0.5) * 6 + (rnd() < 0.06 ? (rnd() - 0.5) * 12 : 0);
+  for (let x = x0; x < x1; x += step) pts.push([x + (rnd() - 0.5) * 3, y0 + jit()]);
+  for (let y = y0; y < y1; y += step) pts.push([x1 + jit(), y + (rnd() - 0.5) * 3]);
+  for (let x = x1; x > x0; x -= step) pts.push([x + (rnd() - 0.5) * 3, y1 + jit()]);
+  for (let y = y1; y > y0; y -= step) pts.push([x0 + jit(), y + (rnd() - 0.5) * 3]);
+  const poly = () => { g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath(); };
+
+  // sombra do papel
+  g.save(); g.shadowColor = 'rgba(0,0,0,0.75)'; g.shadowBlur = 20; g.shadowOffsetX = 4; g.shadowOffsetY = 7;
+  poly(); g.fillStyle = '#b79a62'; g.fill(); g.restore();
+
+  g.save(); poly(); g.clip();
+  // papel envelhecido
+  const base = g.createRadialGradient(LW / 2, LH / 2, 40, LW / 2, LH / 2, LW * 0.62);
+  base.addColorStop(0, '#dcc995'); base.addColorStop(0.6, '#c9ae78'); base.addColorStop(1, '#a98a52');
+  g.fillStyle = base; g.fillRect(0, 0, LW, LH);
+  // manchas de umidade/café
+  for (let i = 0; i < 5; i++) {
+    const mx = x0 + rnd() * (x1 - x0), my = y0 + rnd() * (y1 - y0), r = 40 + rnd() * 90;
+    const st = g.createRadialGradient(mx, my, r * 0.2, mx, my, r);
+    st.addColorStop(0, 'rgba(120,80,30,0)'); st.addColorStop(0.75, 'rgba(120,80,30,' + (0.10 + rnd() * 0.10) + ')'); st.addColorStop(1, 'rgba(120,80,30,0)');
+    g.fillStyle = st; g.fillRect(mx - r, my - r, r * 2, r * 2);
+  }
+  // grãos e pontinhos
+  for (let i = 0; i < 1800; i++) {
+    g.fillStyle = 'rgba(' + (60 + rnd() * 40 | 0) + ',' + (35 + rnd() * 25 | 0) + ',10,' + (0.04 + rnd() * 0.10) + ')';
+    g.fillRect(x0 + rnd() * (x1 - x0), y0 + rnd() * (y1 - y0), 1 + rnd() * 1.6, 1 + rnd() * 1.6);
+  }
+  // dobras (a carta ficou dobrada em quatro)
+  for (const [ax, ay, bx, by] of [[LW / 2, y0, LW / 2 + 3, y1], [x0, LH / 2, x1, LH / 2 - 3]]) {
+    g.strokeStyle = 'rgba(60,35,10,0.30)'; g.lineWidth = 2; g.beginPath(); g.moveTo(ax, ay); g.lineTo(bx, by); g.stroke();
+    g.strokeStyle = 'rgba(255,240,200,0.25)'; g.lineWidth = 2; g.beginPath(); g.moveTo(ax + 2, ay); g.lineTo(bx + 2, by); g.stroke();
+  }
+  // bordas queimadas/escurecidas
+  const vg = g.createRadialGradient(LW / 2, LH / 2, LH * 0.28, LW / 2, LH / 2, LW * 0.60);
+  vg.addColorStop(0, 'rgba(70,40,10,0)'); vg.addColorStop(1, 'rgba(70,40,10,0.62)');
+  g.fillStyle = vg; g.fillRect(0, 0, LW, LH);
+  g.restore();
+
+  // texto rabiscado às pressas: letra grande, torta, com tamanho/inclinação irregulares
+  const ink = '#1c120b', size = 50, maxW = (x1 - x0) - 120;
+  g.textBaseline = 'alphabetic';
+  g.font = size + 'px ' + LETTER_FONT;
+  const words = text.split(/\s+/), lines = []; let cur = '';
+  for (const w of words) {
+    const t = cur ? cur + ' ' + w : w;
+    if (cur && g.measureText(t).width > maxW) { lines.push(cur); cur = w; } else cur = t;
+  }
+  if (cur) lines.push(cur);
+  const lineH = 74, startY = LH / 2 - ((lines.length - 1) * lineH) / 2 + 14;
+  let lastLineEnd = null;
+  lines.forEach((ln, li) => {
+    const glyphs = [...ln].map(ch => {
+      const sz = size * (0.86 + rnd() * 0.32);
+      g.font = sz + 'px ' + LETTER_FONT;
+      return { ch, sz, adv: g.measureText(ch).width * (0.80 + rnd() * 0.22), rot: (rnd() - 0.5) * 0.42, dy: (rnd() - 0.5) * 12, sy: 0.88 + rnd() * 0.28, a: 0.82 + rnd() * 0.18 };
+    });
+    const total = glyphs.reduce((a, q) => a + q.adv, 0);
+    const slope = 0.05 + (rnd() - 0.5) * 0.05;               // a linha vai caindo para a direita
+    let x = LW / 2 - total / 2 + (rnd() - 0.5) * 26;
+    const yBase = startY + li * lineH + (rnd() - 0.5) * 10;
+    const xStart = x;
+    for (const q of glyphs) {
+      g.save();
+      g.translate(x, yBase + q.dy + (x - xStart) * slope);
+      g.rotate(q.rot + slope);
+      g.scale(1, q.sy);
+      g.font = q.sz + 'px ' + LETTER_FONT;
+      g.fillStyle = ink; g.globalAlpha = q.a;
+      g.shadowColor = 'rgba(28,18,11,0.55)'; g.shadowBlur = 2;   // tinta borrando no papel
+      g.fillText(q.ch, 0, 0);
+      g.fillText(q.ch, 0.9, 0.6);                              // traço mais grosso, de quem escreve apertando a caneta
+      g.restore();
+      x += q.adv;
+    }
+    lastLineEnd = { x0: xStart, x1: x, y: yBase + (x - xStart) * slope, slope };
+  });
+  // risco apressado embaixo da última linha
+  if (lastLineEnd) {
+    const L = lastLineEnd;
+    g.save(); g.strokeStyle = ink; g.globalAlpha = 0.8; g.lineWidth = 2.4; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(L.x0 - 8, L.y + 22);
+    g.bezierCurveTo(L.x0 + (L.x1 - L.x0) * 0.3, L.y + 14 + rnd() * 6, L.x0 + (L.x1 - L.x0) * 0.7, L.y + 30 - rnd() * 6, L.x1 + 16, L.y + 18 + (L.x1 - L.x0) * L.slope * 0.4);
+    g.stroke(); g.restore();
+  }
+  // respingos de tinta
+  g.fillStyle = ink;
+  for (let i = 0; i < 9; i++) {
+    g.globalAlpha = 0.25 + rnd() * 0.55;
+    g.beginPath(); g.arc(LW / 2 + (rnd() - 0.5) * 460, LH / 2 + (rnd() - 0.5) * 280, 0.8 + rnd() * 2.4, 0, Math.PI * 2); g.fill();
+  }
+  g.globalAlpha = 1;
+  return c;
+}
+
+function openLetter(entry) {
+  LETTER.canvas = buildLetterCanvas(entry.desc || '');
+  LETTER.name = entry.name || 'Carta';
+  LETTER.start = performance.now();
+  pause.view = 'letter';
+  playSound('click_menu');
+}
+function closeLetter() { pause.view = 'inventory'; }
+
+function drawLetter() {
+  addHit(0, 0, W, H, { click: closeLetter });
+  const k = clamp((performance.now() - LETTER.start) / 380, 0, 1), e = 1 - Math.pow(1 - k, 3);
+  const c = LETTER.canvas;
+  if (!c) return;
+  const sc = Math.min(1, (H - 70) / c.height, (W - 40) / c.width) * (0.92 + 0.08 * e);
+  ctx.save();
+  ctx.globalAlpha = e;
+  ctx.translate(W / 2, H / 2 - 8);
+  ctx.rotate(-0.025 * (1 - e) - 0.012);
+  ctx.drawImage(c, -c.width * sc / 2, -c.height * sc / 2, c.width * sc, c.height * sc);
+  ctx.restore();
+  menuText('Clique, Enter ou Esc: guardar a carta', W / 2, H - 20, '12px monospace', 'rgba(255,255,255,0.4)');
+}
+
+function drawInventory() {
+  menuText('INVENTÁRIO', W / 2, 78, 'bold 36px monospace', '#d9d0b4');
+
+  // Abas
+  const tabW = 190, tabX0 = W / 2 - (tabW * INV_TABS.length) / 2;
+  INV_TABS.forEach((t, i) => {
+    const sel = i === inventory.tab, x = tabX0 + i * tabW;
+    menuText(sel ? '[ ' + t.label + ' ]' : t.label, x + tabW / 2, 132, '20px monospace', sel ? '#ffdc78' : '#8a8a95');
+    addHit(x, 106, tabW, 36, { click: () => setInvTab(i) });
+  });
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  ctx.fillRect(80, 150, W - 160, 2);
+
+  const tab = INV_TABS[inventory.tab];
+  const list = inventoryEntries(tab.id);
+  if (!list.length) {
+    menuText(tab.empty, W / 2, 290, '18px monospace', 'rgba(255,255,255,0.45)');
+  } else {
+    inventory.sel = Math.min(inventory.sel, list.length - 1);
+    // Lista à esquerda
+    list.forEach((e, i) => {
+      const sel = i === inventory.sel, y = 196 + i * 38;
+      menuText(sel ? '> ' + e.name : '  ' + e.name, 100, y, '20px monospace', sel ? '#ffdc78' : '#a9a9b5', 'left');
+      addHit(90, y - 26, 330, 36, { hover: () => { inventory.sel = i; }, click: () => { inventory.sel = i; } });
+    });
+    // Detalhe à direita
+    const cur = list[inventory.sel];
+    ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.fillRect(450, 170, 2, 280);
+    menuText(cur.name, 480, 196, 'bold 22px monospace', '#d9d0b4', 'left');
+    if (tab.id === 'notas') {          // o texto da nota só aparece ao abrir a carta
+      const hint = invWrap('Um papel velho, dobrado às pressas. Parece que alguém escreveu com muita pressa.', W - 480 - 90, '17px monospace');
+      hint.forEach((ln, i) => menuText(ln, 480, 232 + i * 26, '17px monospace', 'rgba(255,255,255,0.8)', 'left'));
+      const by = 232 + hint.length * 26 + 34;
+      menuText('[ Abrir carta ]', 480, by, 'bold 20px monospace', '#ffdc78', 'left');
+      addHit(470, by - 26, 230, 36, { click: () => openLetter(cur) });
+    } else {
+      const lines = invWrap(cur.desc || '', W - 480 - 90, '17px monospace');
+      lines.forEach((ln, i) => menuText(ln, 480, 232 + i * 26, '17px monospace', 'rgba(255,255,255,0.8)', 'left'));
+    }
+  }
+
+  menuText(tab.id === 'notas' && list.length ? 'A/D ou clique: trocar aba  |  W/S: escolher  |  Enter: abrir carta  |  I, Tab ou Esc: fechar'
+                                             : 'A/D ou clique: trocar aba  |  W/S: escolher  |  I, Tab ou Esc: fechar', W / 2, H - 22, '12px monospace', 'rgba(255,255,255,0.35)');
+}
+
+function clearInputFlags() {
+  for (const k in pressed) delete pressed[k];
+  mouse.clicked = false; mouse.moved = false; mouse.back = false; mouse.wheel = 0;
+}
+function openPause() {
+  pause.open = true; pause.view = 'main'; pause.sel = 0; pause.msg = ''; pause.msgT = 0;
+  HITS = []; mouse.drag = null;
+  clearInputFlags();
+  if (!walkAudio.paused) { walkAudio.pause(); walkAudio.currentTime = 0; }
+  pauseGeneratorLoop();
+  pauseGhostAudio();
+}
+function closePause() {
+  pause.open = false;
+  HITS = []; mouse.drag = null;
+  canvas.style.cursor = 'default';
+  clearInputFlags();
+}
+
+/* ============================ SAVE / CARREGAR ============================
+   Um slot, guardado no navegador (localStorage). Salvar: Pausa (Esc) > "Salvar jogo".
+   Carregar: Menu principal > "Carregar Jogo" (aparece quando existe save).
+   Não dá para salvar durante conversa, susto ou transição (as falas têm funções que não cabem no save). */
+const SAVE_KEY = 'jogo_casa_save';
+const SAVE_VERSION = 1;
+let SAVE_CACHE;                                     // undefined = ainda não lido
+
+function getSave() {
+  if (SAVE_CACHE !== undefined) return SAVE_CACHE;
+  SAVE_CACHE = null;
+  try {
+    const d = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
+    if (d && d.v === SAVE_VERSION && SCENES[d.sceneId] && d.player) SAVE_CACHE = d;
+  } catch (e) {}
+  return SAVE_CACHE;
+}
+
+function saveDateText(t) {
+  try { return new Date(t).toLocaleString('pt-BR', { day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' }); }
+  catch (e) { return ''; }
+}
+
+function whyCannotSave() {
+  if (intro.active) return 'Ainda não dá para salvar.';
+  if (dialog.active) return 'Termine a conversa antes de salvar.';
+  if (fade.dir !== 0 || fade.alpha > 0) return 'Aguarde a transição para salvar.';
+  if (scare.phase !== 'idle' && scare.phase !== 'done') return 'Não dá para salvar agora.';
+  if (power.flicker > 0 || guide.afterPending) return 'Aguarde as luzes para salvar.';
+  return null;
+}
+
+function writeSave() {
+  const copy = list => list.map(e => ({ id: e.id, name: e.name, desc: e.desc }));
+  const d = {
+    v: SAVE_VERSION,
+    time: Date.now(),
+    sceneId,
+    player: { x: player.x, y: player.y, facing: player.facing },
+    hasBasementKey, parentsDoorOpen,
+    lampsOn: { ...lampsOn },
+    parts: { ...parts },
+    power: { on: power.on, afterDialogPending: power.afterDialogPending },
+    quest: { ...quest },
+    chestKey: { ...chestKey },
+    musicBox: { taken: musicBox.taken, pieces: { ...musicBox.pieces } },
+    scare: { triggered: scare.triggered, phase: scare.phase === 'done' ? 'done' : 'idle', x: scare.x, y: scare.y ?? null, sceneId: scare.sceneId || null, alpha: scare.alpha, dir: scare.dir || 1 },
+    ghostAudio: { appearanceEverPlayed: GHOST_AUDIO.appearanceEverPlayed },
+    guide: { active: guide.active, done: guide.done, step: guide.step, state: guide.state },
+    introDone: INTRO_DIALOG.done,
+    inventory: { notes: copy(inventory.notes), tools: copy(inventory.tools), others: copy(inventory.others) }
+  };
+  try {
+    localStorage.setItem(SAVE_KEY, JSON.stringify(d));
+    SAVE_CACHE = d;
+    return true;
+  } catch (e) { return false; }
+}
+
+function doManualSave() {
+  const why = whyCannotSave();
+  if (why) { pause.msg = why; pause.msgT = 3; playSound('blocked_door'); return; }
+  if (writeSave()) { pause.msg = 'Jogo salvo.'; playSound('collected_item'); }
+  else pause.msg = 'Não foi possível salvar (armazenamento bloqueado).';
+  pause.msgT = 3;
+}
+
+function applySave(d) {
+  resetGame();                                      // começa de um estado limpo
+  sceneId = d.sceneId; scene = SCENES[sceneId];
+  player.x = clamp(+d.player.x || scene.spawnX, player.w / 2, scene.width - player.w / 2);
+  player.y = clamp(+d.player.y || CONFIG.floorY + 30, CONFIG.walkMinY, CONFIG.walkMaxY);
+  player.facing = d.player.facing === -1 ? -1 : 1;
+  hasBasementKey = !!d.hasBasementKey;
+  parentsDoorOpen = !!d.parentsDoorOpen;
+  Object.assign(lampsOn, d.lampsOn || {});
+  for (const k in parts) parts[k] = !!(d.parts && d.parts[k]);
+  power.on = !!(d.power && d.power.on);
+  power.afterDialogPending = !!(d.power && d.power.afterDialogPending);
+  power.flicker = 0; power.soundStarted = power.on;
+  quest.partsActive = !!(d.quest && d.quest.partsActive);
+  quest.exploreActive = !!(d.quest && d.quest.exploreActive);
+  chestKey.found = !!(d.chestKey && d.chestKey.found);
+  chestKey.introSeen = !!(d.chestKey && d.chestKey.introSeen);
+  chestKey.opened = !!(d.chestKey && d.chestKey.opened);
+  musicBox.taken = !!(d.musicBox && d.musicBox.taken);
+  for (const k in musicBox.pieces) musicBox.pieces[k] = !!(d.musicBox && d.musicBox.pieces && d.musicBox.pieces[k]);
+  GHOST_AUDIO.appearanceEverPlayed = !!(d.ghostAudio && d.ghostAudio.appearanceEverPlayed);
+  scare.triggered = !!(d.scare && d.scare.triggered);
+  scare.phase = (d.scare && d.scare.phase === 'done') ? 'done' : 'idle';
+  if (scare.phase === 'idle') { GHOST_AUDIO.appearancePlayed = false; GHOST_AUDIO.presence.pause(); GHOST_AUDIO.presence.currentTime = 0; }
+  if (scare.phase === 'done') {                     // a sombra continua parada onde estava
+    scare.x = +d.scare.x || 0; scare.t = 0;
+    scare.alpha = typeof d.scare.alpha === 'number' ? clamp(d.scare.alpha, 0, 1) : 1;
+    scare.dir = d.scare.dir === -1 ? -1 : 1; scare.face = scare.dir;
+    scare.y = (typeof d.scare.y === 'number') ? d.scare.y : player.y;
+    scare.sceneId = d.scare.sceneId || 'quarto_pais';
+  }
+  const g = d.guide;
+  if (g) {                                          // sombra guia: continua de onde estava
+    guide.active = !!g.active; guide.done = !!g.done; guide.step = clamp(g.step | 0, -1, GUIDE_ROUTE.length - 1);
+    guide.state = g.state || 'follow';
+  } else if (scare.phase === 'done') startGuide();  // save antigo: a sombra estava só parada
+  guide.t = guide.state === 'appearing' ? scare.alpha * GUIDE.appearTime : 0;
+  guideResetBrain();
+  if (guide.done) scare.alpha = 0;
+  INTRO_DIALOG.done = !!d.introDone;
+  const inv = d.inventory || {};
+  for (const key of ['notes', 'tools', 'others']) {
+    inventory[key].length = 0;
+    for (const e of (inv[key] || [])) inventory[key].push({ id: e.id, name: e.name, desc: e.desc });
+  }
+  INTRO_AUDIO.played = true;                        // não repete a trilha de abertura
+  camera.x = clamp(player.x - viewW() / 2, 0, Math.max(0, scene.width - viewW()));
+  nearest = null;
+}
+
+function resetGame() {
+  for (const k in lampsOn) delete lampsOn[k];
+  hasBasementKey = false;
+  chestKey.found = false; chestKey.introSeen = false; chestKey.opened = false;
+  musicBox.taken = false; for (const k in musicBox.pieces) musicBox.pieces[k] = false;
+  scare.phase = 'idle'; scare.t = 0; scare.flash = 0; scare.triggered = false; scare.alpha = 0; scare.run = 0; scare.cut = false; scare.sceneId = null; scare.y = null; scare.dir = 1; scare.face = 1;
+  guide.active = false; guide.done = false; guide.step = 0; guide.state = 'follow'; guide.t = 0; guide.moving = false; guide.afterPending = false; guideResetBrain();
+  parentsDoorOpen = false;
+  parts.fusivel = parts.vela = parts.correia = false;
+  power.on = false; power.flicker = 0; power.afterDialogPending = false; power.soundStarted = false;
+  quest.partsActive = false; quest.exploreActive = false;
+  intro.active = CONFIG.showIntro; intro.t = 0; intro.leaving = false; intro.alpha = 1;
+  toast.t = 0;
+  inventory.tab = 0; inventory.sel = 0; inventory.notes.length = 0; inventory.tools.length = 0; inventory.others.length = 0;
+  INTRO_DIALOG.done = false;
+  dialog.active = false; dialog.onEnd = null; dialog.lines = []; dialog.index = 0; dialog.shown = 0;
+  fade.alpha = 0; fade.dir = 0; fade.callback = null;
+  cheatTestLights = false; typeBuffer = '';
+  sceneId = 'sala'; scene = SCENES.sala;
+  player.x = scene.spawnX; player.y = CONFIG.floorY + 30; player.vx = 0; player.vy = 0;
+  player.facing = 1; player.anim = 0; player.state = 'idle';
+  camera.x = clamp(player.x - viewW() / 2, 0, scene.width - viewW());
+  nearest = null;
+  chandelierSway.v = 0;
+  
+  stopGeneratorLoop();
+  stopGhostAudio();
+
+  clearInterval(MUSIC.timer);
+  MUSIC.players.forEach(p => p.pause());
+  MUSIC.players = []; MUSIC.started = false; MUSIC.active = 0;
+  if (INTRO_AUDIO.audio) INTRO_AUDIO.audio.pause();
+  INTRO_AUDIO.audio = null; INTRO_AUDIO.played = false;
+  if (!walkAudio.paused) { walkAudio.pause(); walkAudio.currentTime = 0; }
+}
+
+function goToMainMenu() {
+  pause.open = false; pause.view = 'main'; pause.sel = 0;
+  resetGame();
+  
+  clearInterval(MENU_THEME.timer);
+  MENU_THEME.players.forEach(p => p.pause());
+  MENU_THEME.players = []; MENU_THEME.started = false; MENU_THEME.stopped = false;
+  MENU_THEME.tries = 0; MENU_THEME.master = 1; MENU_THEME.active = 0;
+  MENU_THEME.fading = false; MENU_THEME.lastTick = 0;
+  APP.state = 'menu'; APP.sel = 0; APP.starting = false; APP.out = 0; APP.t = 0; APP.fade = 1; APP.tr = null;
+  HITS = []; mouse.drag = null;
+  canvas.style.cursor = 'default';
+  clearInputFlags();
+}
+
+function updatePause(dt) {
+  const confirm = pressed.Enter || pressed.Space || pressed.KeyE;
+  const back = pressed.Escape || pressed.Backspace || mouse.back;
+  const upP = pressed.ArrowUp || pressed.KeyW, downP = pressed.ArrowDown || pressed.KeyS;
+  const dx = ((pressed.ArrowRight || pressed.KeyD) ? 1 : 0) - ((pressed.ArrowLeft || pressed.KeyA) ? 1 : 0);
+  const viewAtStart = pause.view;
+  if (pause.msgT > 0) pause.msgT = Math.max(0, pause.msgT - dt);
+
+  if (pause.view === 'main') {
+    const n = PAUSE_ITEMS.length;
+    if (upP)   pause.sel = (pause.sel + n - 1) % n;
+    if (downP) pause.sel = (pause.sel + 1) % n;
+    if (confirm) { playSound('click_menu'); PAUSE_ITEMS[pause.sel].run(); }
+    else if (back || pressed.KeyP) closePause();
+  } else if (pause.view === 'options') {
+    updateOptionsInput(upP, downP, dx, confirm, back, optionsBack);
+  } else if (pause.view === 'inventory') {
+    updateInventoryInput(upP, downP, dx, back, confirm);
+  } else if (pause.view === 'letter') {
+    if (confirm || back || pressed.KeyI || pressed.Tab) closeLetter();
+  } else if (pause.view === 'confirm') {
+    if (upP || downP || dx) pause.conf = 1 - pause.conf;
+    if (confirm) {
+      playSound('click_menu');
+      if (pause.conf === 0) goToMainMenu(); else pause.view = 'main';
+    } else if (back) pause.view = 'main';
+  }
+
+  if (pause.open && pause.view === viewAtStart) handleMouse();
+  clearInputFlags();
+}
+
+function drawPause() {
+  HITS = [];
+  ctx.fillStyle = 'rgba(0,0,0,0.82)'; ctx.fillRect(0, 0, W, H);
+
+  if (pause.view === 'main') {
+    menuText('PAUSA', W / 2, 150, 'bold 40px monospace', '#d9d0b4');
+    PAUSE_ITEMS.forEach((it, i) => {
+      const sel = i === pause.sel, y = 240 + i * 48;
+      menuText(sel ? '> ' + it.label + ' <' : it.label, W / 2, y, '24px monospace', sel ? '#ffdc78' : '#8a8a95');
+      addHit(W / 2 - 220, y - 28, 440, 40, { hover: () => { pause.sel = i; }, click: () => { pause.sel = i; it.run(); } });
+    });
+    if (pause.msgT > 0) menuText(pause.msg, W / 2, 240 + PAUSE_ITEMS.length * 48 + 20, '16px monospace', '#ffdc78');
+    menuText('Esc ou P: retomar  |  W/S ou mouse: escolher  |  Enter ou clique: confirmar', W / 2, H - 22, '12px monospace', 'rgba(255,255,255,0.35)');
+
+  } else if (pause.view === 'options') {
+    drawOptions();
+
+  } else if (pause.view === 'inventory') {
+    drawInventory();
+
+  } else if (pause.view === 'letter') {
+    drawLetter();
+
+  } else if (pause.view === 'confirm') {
+    menuText('VOLTAR AO MENU PRINCIPAL?', W / 2, 190, 'bold 30px monospace', '#d9d0b4');
+    menuText('O progresso não salvo será perdido.', W / 2, 235, '16px monospace', 'rgba(255,255,255,0.5)');
+    ['Sim', 'Não'].forEach((label, i) => {
+      const sel = i === pause.conf, y = 320 + i * 50;
+      menuText(sel ? '> ' + label + ' <' : label, W / 2, y, '24px monospace', sel ? '#ffdc78' : '#8a8a95');
+      addHit(W / 2 - 120, y - 28, 240, 40, {
+        hover: () => { pause.conf = i; },
+        click: () => { pause.conf = i; if (i === 0) goToMainMenu(); else pause.view = 'main'; }
+      });
+    });
+    menuText('W/S ou mouse: escolher  |  Enter ou clique: confirmar  |  Esc: cancelar', W / 2, H - 22, '12px monospace', 'rgba(255,255,255,0.35)');
+  }
+  ctx.textAlign = 'left';
+}
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (APP.state !== 'game') {            
+    if (!GHOST_AUDIO.presence.paused || GHOST_AUDIO.present) stopGhostAudio();   // trava de segurança
+    updateScreens(dt);
+    drawScreens();
+    requestAnimationFrame(loop);
+    return;
+  }
+  if (!pause.open && (pressed.Escape || pressed.KeyP) && !intro.active && fade.dir === 0) openPause();
+  else if (!pause.open && (pressed.KeyI || pressed.Tab) && !intro.active && !dialog.active && fade.dir === 0) openInventory();
+  if (pause.open) updatePause(dt); else update(dt);
+  ctx.save();
+  ctx.translate(0, H);
+  ctx.scale(CONFIG.zoom, CONFIG.zoom);
+  ctx.translate(0, -H);
+  drawBackground();
+  drawWorld();
+  if (scare.phase !== 'idle') {                // o fantasma é desenhado ANTES da iluminação, na mesma camada do personagem:
+    ctx.save();                                // assim a escuridão e a luz ao redor do jogador também agem sobre ele
+    ctx.translate(-Math.round(camera.x), 0);   // o zoom já foi aplicado acima: aplicar de novo deixava a sombra fora do lugar
+    drawShadowFigure();
+    ctx.restore();
+  }
+  drawLighting();
+  drawInteractLabel();
+  ctx.restore();
+  drawLabelsBehindPlayer();
+  drawUI();
+  if (scare.phase === 'flash') {               // o piscar em preto cobre a tela inteira
+    const fa = scareFlashAlpha();
+    if (fa > 0) { ctx.fillStyle = `rgba(0,0,0,${fa})`; ctx.fillRect(0, 0, W, H); }
+  }
+  if (pause.open) drawPause();
+  requestAnimationFrame(loop);
+}
+player.x = scene.spawnX;
+camera.x = clamp(player.x - viewW()/2, 0, scene.width - viewW());
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
